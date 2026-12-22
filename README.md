@@ -90,6 +90,8 @@ POD_INFO = []
 | --prefix_num | int | 前缀个数，默认值1 |
 | --repeat_rate| str | 数据集前缀重复率，默认值0.5，支持格式：百分比如 "50%" 或小数如 "0.5" |
 | --prefix_test| bool | 是否在全量数据集测试前，先测试一遍前缀，默认值false|
+| --prefix_metrics | bool | 开启命中率统计，不触发预热。多轮测试和带预热的单轮前缀测试默认开启 |
+| --no_prefix_metrics | bool | 关闭命中率统计，跳过对 /metrics 的请求，保留已配置的预热 |
 | --seed| int | 随机种子，仅适用生成带前缀数据集，不同seed生成的随机token不重复，默认值1 |
 | --dp| int | dp域数量，默认值1 ，保证模型推理时前缀会预热到每个dp域上|
 | --reverse_dataset | bool | 按 prefix_num 分块生成回文全量数据集，默认 false |
@@ -117,6 +119,10 @@ python3 aisbench_test.py --dataset_type multiturn --data_num 2 --turns 3 \
 | `every` | 使用本次服务实际生成的回答，逐轮发送 | 6 |
 | `every_with_gt` | 使用数据集预设回答，逐轮发送 | 6 |
 | `last` | 携带全部预设历史，只发送最后一个问题 | 2 |
+
+多轮测试默认在正式测试前后各采集一次 `/metrics`，控制台显示 **Prefix cache hit summary**。
+直接运行上面的命令即可统计多轮历史复用，无需指定 `--prefix_test`。指定 `--repeat` 时，汇总覆盖全部重复执行。
+若开启前缀预热，预热与正式测试各自采样、分别展示。只想预热时可同时指定 `--prefix_test --no_prefix_metrics`。
 
 会话内串行，`--concurrency` 控制并发会话数。`--repeat` 每次重跑整批会话。
 生成的 JSONL 保存在 `DATASET_PATH`，具体文件见日志。合成预设回答使用 GSM8K 语料截取或填充，仅用于性能测试。
@@ -278,7 +284,9 @@ python3 aisbench_test.py --input_len 2048 --output_len 2048 --data_num 160 --con
 `aisbench_all.log` 或者 `outputs/default/时间戳/aisbench.log`
 
 4、命中率获取：
-见打屏日志
+控制台的 `Prefix cache hit summary` 汇总有效节点的 HBM 和 External Cache 命中率。
+`aisbench.log` 和 `aisbench_all.log` 中的 `Prefix cache hit detail` 按节点和 engine 展示明细。
+指标来自服务端累计计数，同一模型的其他并发流量也会计入。
 
 ## 五、语料池清理
 
@@ -329,7 +337,9 @@ done
 
 ## 5、打屏不显示prefix cache命中率信息
 
-只有开启--prefix_test才会打印命中率信息，其余情况可参考【2）b.发送curl命令】在测试前后分别发送curl命令获取metrics信息，自行计算命中率，计算公式如下：
+多轮测试默认展示汇总。单轮测试沿用原默认行为，带前缀预热时自动展示，其他场景可加 `--prefix_metrics` 单独开启。
+若指定了 `--no_prefix_metrics`，请移除该参数。若所有节点的指标均不可用，汇总显示 `N/A`，请检查节点、模型名和指标是否齐全。
+可参考下方 curl 命令，在测试前后分别获取指标，按以下公式核对命中率。
 
 hit rate = (第二次查询prefix_cache_hits - 第一次查询prefix_cache_hits) / (第二次查询prefix_cache_queries - 第一次查询prefix_cache_queries)
 

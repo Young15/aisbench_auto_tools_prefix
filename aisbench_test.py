@@ -8,6 +8,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from transformers import AutoTokenizer
@@ -42,6 +43,11 @@ def parse_arguments(argv=None):
     parser.add_argument("--prefix_num", type=int, default=1, help="prefix numbers")
     parser.add_argument("--repeat_rate", type=str, default="0", help="dataset repeat rate")
     parser.add_argument("--prefix_test", action='store_true', default=False, help="test prefix dataset firstly")
+    metrics = parser.add_mutually_exclusive_group()
+    metrics.add_argument("--prefix_metrics", action="store_true", default=None,
+                         help="collect prefix cache metrics (default for multiturn and prefix warmup)")
+    metrics.add_argument("--no_prefix_metrics", dest="prefix_metrics", action="store_false",
+                         help="skip prefix cache metrics without changing warmup")
     parser.add_argument("--seed", type=int, default=1, help="dataset random seed")
     parser.add_argument("--dp", type=int, default=1, help="dp size")
     parser.add_argument("--length_mean", type=int, default=None, help="gaussian mean for variable length")
@@ -54,6 +60,8 @@ def parse_arguments(argv=None):
                         help="generate a reversed-order dataset copy (block = prefix_num)")
     args = parser.parse_args(argv)
     args.multiturn = args.dataset_type in ("multiturn", "multi_turn") or args.turns is not None
+    if args.prefix_metrics is None:
+        args.prefix_metrics = args.multiturn or (args.dataset_type == "prefix_cache" and args.prefix_test)
     if not args.multiturn:
         if args.turn_input_len is not None or args.infer_mode is not None:
             parser.error("--turn_input_len 和 --infer_mode 需要 --dataset_type multiturn 或 --turns")
@@ -245,15 +253,11 @@ def run_multiturn_phase(args, root, dataset, stats, repeat_rate, warmup=False):
                "--work-dir", OUTPUT_DIR, "--debug", "--num-warmups", "0"]
     logging.info("多轮%s %s，数据集 %s", "预热" if warmup else "测试", stats, dataset)
     logging.info("执行 %s", shlex.join(command))
-    if args.prefix_test:
-        pods = POD_INFO or [f"{HOST_IP}:{HOST_PORT}"]
-        before = get_pod_metrics_info(pods)
-    for index in range(1 if warmup else args.repeat):
-        logging.info("Execution rounds: %s", index + 1)
-        offset = os.path.getsize("aisbench.log")
-        run_logged(command)
-    if args.prefix_test:
-        cal_prefix_hit_info(*before, *get_pod_metrics_info(pods))
+    with prefix_cache_metrics(args.prefix_metrics):
+        for index in range(1 if warmup else args.repeat):
+            logging.info("Execution rounds: %s", index + 1)
+            offset = os.path.getsize("aisbench.log")
+            run_logged(command)
     save_result(rate, args.npu_num, repeat_rate, dialogue_stats=stats, log_offset=offset)
 
 
@@ -337,21 +341,35 @@ def _fetch_pod_metrics(pod):
 def get_pod_metrics_info(pod_info):
     query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = {}, {}, {}, {}
     with ThreadPoolExecutor(max_workers=len(pod_info)) as executor:
-        futures = [executor.submit(_fetch_pod_metrics, pod) for pod in pod_info]
+        futures = {executor.submit(_fetch_pod_metrics, pod): pod for pod in pod_info}
         for future in as_completed(futures):
-            pod, q_n, q_e, h_n, h_e = future.result()
+            try:
+                pod, q_n, q_e, h_n, h_e = future.result()
+            except (ValueError, IndexError, AttributeError) as error:
+                logging.warning("无法解析 POD_INFO 中的节点 %r，跳过采样：%s", futures[future], error)
+                continue
             query_tokens[pod] = q_n
             query_tokens_external[pod] = q_e
             hit_tokens[pod] = h_n
             hit_tokens_external[pod] = h_e
     return query_tokens, query_tokens_external, hit_tokens, hit_tokens_external
 
+
+@contextmanager
+def prefix_cache_metrics(enabled):
+    """每个测试阶段独立采样，正式测试的统计窗口覆盖全部 repeat。"""
+    if not enabled:
+        yield
+        return
+    pods = POD_INFO or [f"{HOST_IP}:{HOST_PORT}"]
+    logging.info("pod_info: %s", pods)
+    before = get_pod_metrics_info(pods)
+    yield
+    cal_prefix_hit_info(*before, *get_pod_metrics_info(pods))
+
+
 def cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tokens_external, query_tokens_new,
                         query_tokens_external_new, hit_tokens_new, hit_tokens_external_new):
-    if not query_tokens:
-        logging.warning("No prefix cache metrics found.")
-        return
-
     # 输出格式
     line_width = 118
     scope_width, hbm_rate_width, hbm_detail_width, external_rate_width = 35, 19, 21, 21
@@ -418,6 +436,7 @@ def cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tok
         total_external_hits += pod_external_hits
 
     if not pod_sections:
+        print("Prefix cache hit summary\nN/A (no valid prefix cache metrics)")
         logging.warning(f"No valid prefix cache metrics found. Skipped PODs: {', '.join(skipped_pods)}")
         return
 
@@ -554,6 +573,7 @@ if __name__ == '__main__':
     logging.info(f"prefix numbers: {prefix_num}")
     logging.info(f"dataset repeat rate: {repeat_rate}")
     logging.info(f"test prefix dataset: {prefix_test}")
+    logging.info(f"prefix cache metrics: {args.prefix_metrics}")
     logging.info(f"dataset type: {dataset_type}")
     logging.info(f"seed: {seed}")
     logging.info(f"dp size: {dp}")
@@ -607,73 +627,37 @@ if __name__ == '__main__':
     ais_bench_cmd = generate_aisbench_command(DEFAULT_PERFORMANCE_TEST)
     logging.info(f"test start, use command: {ais_bench_cmd}")
     
-    # 执行命令    
-    if dataset_type == "prefix_cache":
+    # 执行命令
+    if dataset_type == "prefix_cache" and prefix_test:
         # 前缀数据集测试
-        if prefix_test:
-            if not POD_INFO:
-                pod_info = [HOST_IP+":"+HOST_PORT]
-            else:
-                pod_info = POD_INFO
-            logging.info(f"pod_info: {pod_info}")
-            
-            logging.info(f"[开始] 前缀数据集测试")
-            # 前缀测试: request rate 固定为 0
-            warmup_concurrency = prefix_num if dp == 1 else dp
-            modify_aisbench_api(str(warmup_concurrency), "1", request_rate_param="0")
-            dst_file = generate_test_dataset(src_file_prefix, dst_dir)
+        logging.info(f"[开始] 前缀数据集测试")
+        # 前缀测试: request rate 固定为 0
+        warmup_concurrency = prefix_num if dp == 1 else dp
+        modify_aisbench_api(str(warmup_concurrency), "1", request_rate_param="0")
+        dst_file = generate_test_dataset(src_file_prefix, dst_dir)
 
-            # 命中率计算
-            query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
-
+        # 命中率计算
+        with prefix_cache_metrics(args.prefix_metrics):
             subprocess.run(ais_bench_cmd, shell=True, check=True)
-            logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
+        logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
+        # 保存前缀测试结果
+        save_result(0, npu_num, repeat_rate)
 
-            query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
-            cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tokens_external,query_tokens_new,
-                                query_tokens_external_new, hit_tokens_new, hit_tokens_external_new)
-            
-            # 保存前缀测试结果
-            save_result(0, npu_num, repeat_rate)
-            logging.info(f"[开始] 全量数据集测试")
-            # 命中率计算
-            query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
-            
-            modify_aisbench_api(concurrency,str(output_len))
-            dst_file = generate_test_dataset(src_file_data, dst_dir,
-                                             reverse_dataset=reverse_dataset,
-                                             block_size=reverse_block)
-            # 执行测试命令
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
-            logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
-            
-            query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
-            cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tokens_external, query_tokens_new,
-                                query_tokens_external_new, hit_tokens_new, hit_tokens_external_new)
-            
-        else:
-            logging.info(f"[开始] 全量数据集测试")
-            modify_aisbench_api(concurrency,str(output_len))
-            dst_file = generate_test_dataset(src_file_data, dst_dir,
-                                             reverse_dataset=reverse_dataset,
-                                             block_size=reverse_block)
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
-            logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
-
-    else:
-        logging.info(f"[开始] 全量数据集测试")
-        modify_aisbench_api(concurrency,str(output_len))
-        dst_file = generate_test_dataset(src_file_data, dst_dir,
-                                         reverse_dataset=reverse_dataset,
-                                         block_size=reverse_block)
-        if test_times > 1:
+    logging.info(f"[开始] 全量数据集测试")
+    modify_aisbench_api(concurrency, str(output_len))
+    dst_file = generate_test_dataset(src_file_data, dst_dir,
+                                     reverse_dataset=reverse_dataset,
+                                     block_size=reverse_block)
+    # 命中率计算
+    with prefix_cache_metrics(args.prefix_metrics):
+        # 执行测试命令
+        if dataset_type != "prefix_cache" and test_times > 1:
             for test_time in range(test_times):
                 logging.info(f"Execution rounds: {test_time + 1}")
                 subprocess.run(ais_bench_cmd, shell=True, check=True)
         else:
             subprocess.run(ais_bench_cmd, shell=True, check=True)
-        logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
+    logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
-    
     # 保存结果
     save_result(request_rate, npu_num, repeat_rate)

@@ -1,11 +1,11 @@
 """Multi-turn wrapper regression tests. No model, service or AISBench CLI required."""
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, mock_open, patch
 
 import aisbench_test as wrapper
 import multiturn
@@ -31,7 +31,69 @@ class MultiturnTests(unittest.TestCase):
         for argv in ([], ["--dataset_type", "prefix_cache"], ["--test_accuracy"]):
             args = wrapper.parse_arguments(argv)
             self.assertFalse(args.multiturn)
+            self.assertFalse(args.prefix_metrics)
             self.assertEqual(args.output_len, "1500")
+
+    def test_prefix_metrics_independent_of_warmup(self):
+        for options, enabled, warmup in (
+            ("--dataset_type multiturn", True, False),
+            ("--turns 2 --dataset_type prefix_cache --repeat_rate 50%", True, False),
+            ("--dataset_type prefix_cache --prefix_test", True, True),
+            ("--prefix_metrics", True, False),
+            ("--dataset_type prefix_cache --prefix_metrics", True, False),
+            ("--dataset_type multiturn --no_prefix_metrics", False, False),
+            ("--dataset_type prefix_cache --turns 2 --repeat_rate 50% --prefix_test --no_prefix_metrics",
+             False, True),
+        ):
+            with self.subTest(options=options):
+                args = wrapper.parse_arguments(options.split())
+                self.assertEqual((args.prefix_metrics, args.prefix_test), (enabled, warmup))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            wrapper.parse_arguments(["--prefix_metrics", "--no_prefix_metrics"])
+
+    def test_warmup_and_formal_metrics_use_separate_deltas(self):
+        pod = "worker:8000"
+        snapshots = [tuple({pod: {0: n}} for n in counts) for counts in (
+            (10, 20, 5, 5), (20, 30, 5, 5), (30, 40, 10, 10), (130, 120, 85, 30))]
+        console = io.StringIO()
+        with patch.object(wrapper, "POD_INFO", [pod]), \
+                patch.object(wrapper, "get_pod_metrics_info", side_effect=snapshots) as fetch, \
+                patch("builtins.open", mock_open()) as logs, redirect_stdout(console):
+            with wrapper.prefix_cache_metrics(True):
+                self.assertEqual(fetch.call_count, 1)
+            with wrapper.prefix_cache_metrics(True):
+                self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(fetch.call_args_list, [call([pod])] * 4)
+        self.assertEqual(console.getvalue().count("Prefix cache hit summary"), 2)
+        self.assertIn("75.00%", console.getvalue())
+        self.assertIn("25.00%", console.getvalue())
+        self.assertIn("75/100", console.getvalue())
+        self.assertIn("20/80", console.getvalue())
+        self.assertEqual(logs().write.call_count, 4)
+
+    def test_metrics_disabled_or_unavailable(self):
+        console = io.StringIO()
+        with patch.object(wrapper, "POD_INFO", []), \
+                patch.object(wrapper, "get_prefix_cache_snapshot", return_value=({}, {}, {}, {})) as fetch, \
+                redirect_stdout(console):
+            with wrapper.prefix_cache_metrics(False):
+                pass
+            fetch.assert_not_called()
+            self.assertEqual(console.getvalue(), "")
+            with wrapper.prefix_cache_metrics(True):
+                self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(fetch.call_args_list, [call(wrapper.HOST_IP, str(wrapper.HOST_PORT), wrapper.MODEL_NAME)] * 2)
+        self.assertIn("Prefix cache hit summary", console.getvalue())
+        self.assertIn("N/A", console.getvalue())
+        self.assertNotIn("0.00%", console.getvalue())
+
+    def test_bad_endpoint_does_not_prevent_valid_pod_sampling(self):
+        with patch.object(wrapper, "get_prefix_cache_snapshot", return_value=({0: 10}, {0: 8}, {0: 2}, {0: 1})):
+            with self.assertLogs(level="WARNING") as warnings:
+                queries, _, hits, _ = wrapper.get_pod_metrics_info(["bad-address", "worker:8000"])
+        self.assertIn("bad-address", warnings.output[0])
+        self.assertEqual(queries, {"worker:8000": {0: 10}})
+        self.assertEqual(hits, {"worker:8000": {0: 2}})
 
     def test_synthetic_lengths_seed_and_request_count(self):
         args = wrapper.parse_arguments("--dataset_type multiturn --data_num 2 --input_len 32 "
@@ -101,6 +163,7 @@ class MultiturnTests(unittest.TestCase):
         calls = []
 
         def capture(command):
+            self.assertEqual(fetch.call_count, 1)
             root = Path(command[command.index("--config-dir") + 1])
             model = (root / "models/mt_chat.py").read_text()
             dataset = (root / "datasets/mt_dialogues.py").read_text()
@@ -112,10 +175,14 @@ class MultiturnTests(unittest.TestCase):
             calls.append(list(multiturn.read_dialogues(root / "dialogues.jsonl")))
 
         with patch.object(wrapper, "run_logged", side_effect=capture), \
+                patch.object(wrapper, "get_pod_metrics_info", return_value=({}, {}, {}, {})) as fetch, \
+                patch.object(wrapper, "cal_prefix_hit_info") as summarize, \
                 patch.object(wrapper.os.path, "getsize", return_value=12), \
                 patch.object(wrapper, "save_result") as save, \
                 patch.object(wrapper, "symlink_force", side_effect=AssertionError):
             wrapper.run_multiturn(args, 0, 1)
+        self.assertEqual(fetch.call_count, 2)
+        summarize.assert_called_once()
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0], calls[1])
         save.assert_called_once()
