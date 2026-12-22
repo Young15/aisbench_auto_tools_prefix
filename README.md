@@ -86,6 +86,7 @@ POD_INFO = []
 | --dataset_type| str | normal、prefix_cache 或 multiturn，默认 normal |
 | --turns | int | 生成的每个会话轮数，至少 2。指定后开启多轮，multiturn 默认 3 轮 |
 | --turn_input_len | int | 多轮中第二轮起每轮新增用户正文的目标 token 数，默认等于 input_len |
+| --strict_token_length | bool | 多轮 every 模式按完整 prompt 控制长度，并核验服务端 token 数和逐轮历史 ID。默认关闭 |
 | --infer_mode | str | 多轮推理模式，支持 every（默认）、every_with_gt 和 last |
 | --prefix_num | int | 前缀个数，默认值1 |
 | --repeat_rate| str | 数据集前缀重复率，默认值0.5，支持格式：百分比如 "50%" 或小数如 "0.5" |
@@ -144,6 +145,36 @@ turn      valid/requests      hit_rate        cached/prompt tokens
 变长参数 `--length_*` 作用于首问。按固定长度估算，末轮含输出的正文预算约为
 `input_len + (turns - 1) * turn_input_len + turns * output_len`，还需为聊天模板预留上下文空间。
 
+#### 严格控制完整输入长度
+
+以下命令发送 1 个会话，每轮新增 4096 个输入 token（含模板开销），每轮生成 4096 个 token。服务上下文需至少容纳 24576 个 token。
+
+```bash
+python3 aisbench_test.py --dataset_type multiturn --data_num 1 --turns 3 \
+    --input_len 4096 --turn_input_len 4096 --output_len 4096 \
+    --concurrency 1 --request_rate 0 --test_type stream --infer_mode every \
+    --strict_token_length
+```
+
+| 轮次 | 服务端完整输入 | 输出 | 需与上一轮逐个匹配的历史 ID 数 |
+| --- | ---: | ---: | ---: |
+| 1 | 4096 | 4096 | 无历史 |
+| 2 | 12288 | 4096 | 8192 |
+| 3 | 20480 | 4096 | 16384 |
+
+启用后，第 n 轮完整输入目标为 `input_len + (n - 1) * (turn_input_len + output_len)`。
+发送前使用 `MODEL_PATH` 的 tokenizer 和聊天模板渲染完整历史，只截短或补齐当前用户正文。下一轮沿用实际发出的正文和服务返回的回答。
+本地与服务端需使用相同的 tokenizer、模板和思考设置。若无法达到目标长度，工具停止该测试。
+
+服务和中间代理需支持 [vLLM 的 return_token_ids](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/openai/chat_completion/protocol.py#L416-L424)，并透传 `usage`、`prompt_token_ids` 和 `choices[0].token_ids`。
+工具同时核验服务端输入、输出计数与 ID 数量。第二轮起，逐个对比上一轮输入 ID 拼接生成 ID 与本轮输入前缀。文本回填后若分词变化，检查会报告首个差异位置（从 0 开始）。长度对齐本身不保证前缀一致或缓存命中。
+
+控制台和日志搜索 `Strict token check`，逐请求结果见 `mtbench_details.jsonl` 中的 `extra_perf_data.strict_tokens`。
+缺少原始 ID、计数不符、历史不一致或请求缺失时，脚本以非零状态退出，不把该批正式测试写入结果 CSV。
+严格模式支持 stream 和 text，仅用于固定长度的 `every` 正式测试，不校验预热。禁止与 `--length_*` 混用。
+回放 `--dataset` 时也会调整当前问题，可显式指定两种输入长度，源文件保持不变。
+严格模式每个请求只尝试一次，避免混合重试前后的流式 ID。逐轮分词与额外的 ID 传输会增加开销，比较性能时请保持此开关一致。
+
 **回放已有会话。** 将下例保存为 `dialogues.jsonl`，每行一个会话。各会话轮数可以不同。
 
 ```json
@@ -158,7 +189,7 @@ python3 aisbench_test.py --dataset_type multiturn --dataset dialogues.jsonl \
 
 - 支持 JSON 数组或 JSONL。MTBench 的问题字段可为 `prompt` 或 `turns`。`every` 可省略 `reference`。提供时应与问题数组等长，末轮回答可填空字符串。
 - 也可用 ShareGPT 的 `conversations`（`from/value`，human、gpt 交替）或 `messages`（`role/content`，user、assistant 交替）。只接收纯文本，允许以用户问题结尾。
-- 工具临时转为 MTBench，保持 `--output_len` 生效。读取文件全部会话，忽略 `--data_num`，无需指定 `--turns` 或 `--turn_input_len`。
+- 工具临时转为 MTBench，保持 `--output_len` 生效。读取文件全部会话，忽略 `--data_num`，不接受 `--turns`。仅在严格模式下接受 `--turn_input_len`。
 
 **多轮首问共享前缀。** 使用原有 `prefix_cache` 加 `--turns`。预热仅发送公共前缀，正式测试从首问开始。逆序操作以完整会话为单位。
 

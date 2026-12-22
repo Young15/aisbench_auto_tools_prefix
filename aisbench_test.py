@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from transformers import AutoTokenizer
 
 import multiturn
+from strict_tokens import verify_run
 from config import *
 from generate_dataset import create_multi_prefix_dataset, parse_prefix_ratio
 from save_file import experiment_folder, get_data, save_csv, save_log
@@ -38,6 +39,8 @@ def parse_arguments(argv=None):
                         default="normal", help="normal, prefix_cache or multiturn")
     parser.add_argument("--turns", type=int, help="turns per generated session (multiturn default: 3)")
     parser.add_argument("--turn_input_len", type=int, help="new user tokens after turn 1 (default: input_len)")
+    parser.add_argument("--strict_token_length", action="store_true",
+                        help="fit full chat prompts and verify server usage and token-ID history (every mode)")
     parser.add_argument("--infer_mode", choices=("every", "every_with_gt", "last"),
                         help="multiturn history mode (default: every)")
     parser.add_argument("--prefix_num", type=int, default=1, help="prefix numbers")
@@ -63,6 +66,8 @@ def parse_arguments(argv=None):
     if args.prefix_metrics is None:
         args.prefix_metrics = args.multiturn or (args.dataset_type == "prefix_cache" and args.prefix_test)
     if not args.multiturn:
+        if args.strict_token_length:
+            parser.error("--strict_token_length 需要 --dataset_type multiturn 或 --turns")
         if args.turn_input_len is not None or args.infer_mode is not None:
             parser.error("--turn_input_len 和 --infer_mode 需要 --dataset_type multiturn 或 --turns")
         return args
@@ -75,7 +80,15 @@ def validate_multiturn_args(args, parser):
         args.dataset_type = "multiturn"
     if args.test_accuracy:
         parser.error("多轮对话仅支持性能测试，不能使用 --test_accuracy")
-    if args.dataset != "none" and (args.turns is not None or args.turn_input_len is not None
+    if args.strict_token_length:
+        if args.infer_mode not in (None, "every"):
+            parser.error("--strict_token_length 需要 every 模式，使用上一轮真实回答校验历史")
+        if any(v is not None for v in (args.length_mean, args.length_std, args.length_min, args.length_max)):
+            parser.error("--strict_token_length 与变长参数 --length_* 不兼容")
+        if args.turn_input_len is None:
+            args.turn_input_len = args.input_len
+    if args.dataset != "none" and (args.turns is not None
+                                  or (args.turn_input_len is not None and not args.strict_token_length)
                                   or args.dataset_type == "prefix_cache"):
         parser.error("指定多轮数据集时按文件读取完整会话，不能设置生成轮数、轮长或前缀")
     if args.prefix_test and args.dataset_type != "prefix_cache":
@@ -255,6 +268,12 @@ def run_multiturn_phase(args, root, dataset, stats, repeat_rate, warmup=False):
                  max_out_len=1 if warmup else args.output_len, batch_size=concurrency,
                  generation_kwargs=generation)
     collect_usage = args.prefix_metrics and not warmup
+    strict = args.strict_token_length and not warmup
+    if strict:
+        model["strict_lengths"] = [args.input_len, args.turn_input_len]
+        # A retry could mix partial streaming IDs from two independent generations.
+        model["retry"] = 1
+        logging.info("严格校验每轮完整输入、输出和历史 token IDs，服务及代理需支持 return_token_ids")
     multiturn.write_configs(root, dataset, stats["infer_mode"], model, collect_usage=collect_usage)
     command = ["ais_bench", "--config-dir", str(root), "--models", "mt_chat", "--datasets",
                "mt_dialogues", "--mode", "perf", "--summarizer", DEFAULT_PERFORMANCE_TEST,
@@ -271,6 +290,13 @@ def run_multiturn_phase(args, root, dataset, stats, repeat_rate, warmup=False):
         summary = turn_cache_summary(folders, model["abbr"], stats["infer_mode"])
         print(summary)
         append_cache_log(summary)
+    if strict:
+        for repeat, folder in enumerate(folders, 1):
+            if not folder or folder in folders[:repeat - 1]:
+                raise RuntimeError(f"第 {repeat} 次测试缺少独立的 AISBench 输出目录，无法校验")
+            details = Path(folder) / "performances" / model["abbr"] / "mtbench_details.jsonl"
+            verify_run(details, stats, args.input_len, args.turn_input_len, args.output_len)
+        stats = dict(stats, strict_token_length=True)
     save_result(rate, args.npu_num, repeat_rate, dialogue_stats=stats, log_offset=offset)
 
 

@@ -110,8 +110,12 @@ def write_configs(root, dataset, mode, model, *, collect_usage=False):
     """Use private task configs without replacing AISBench's built-in files."""
     (root / "models").mkdir(exist_ok=True)
     (root / "datasets").mkdir(exist_ok=True)
-    module, chat = ("aisbench_cache_chat", "CacheUsageChat") if collect_usage else (
-        "ais_bench.benchmark.models", "VLLMCustomAPIChat")
+    if "strict_lengths" in model:
+        module, chat = "aisbench_cache_chat", "StrictTokenChat"
+    elif collect_usage:
+        module, chat = "aisbench_cache_chat", "CacheUsageChat"
+    else:
+        module, chat = "ais_bench.benchmark.models", "VLLMCustomAPIChat"
     (root / "models/mt_chat.py").write_text(
         f"from {module} import {chat}\n"
         f"models = [dict(type={chat}, **{model!r})]\n", encoding="utf-8")
