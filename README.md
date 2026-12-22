@@ -124,6 +124,21 @@ python3 aisbench_test.py --dataset_type multiturn --data_num 2 --turns 3 \
 直接运行上面的命令即可统计多轮历史复用，无需指定 `--prefix_test`。指定 `--repeat` 时，汇总覆盖全部重复执行。
 若开启前缀预热，预热与正式测试各自采样、分别展示。只想预热时可同时指定 `--prefix_test --no_prefix_metrics`。
 
+**逐轮缓存命中率。** 多轮正式测试默认还会在控制台、`aisbench.log` 和 `aisbench_all.log` 展示下表。示例为 2 个会话，每个会话 3 轮。
+
+```text
+Prefix cache hit summary by turn (API usage)
+turn      valid/requests      hit_rate        cached/prompt tokens
+1         2/2                 0.00%           0/64
+2         2/2                 50.00%          96/192
+3         2/2                 80.00%          256/320
+```
+
+- `turn` 从 1 开始。每轮合并所有会话和所有 `--repeat` 的同轮请求，不含预热。`last` 按各会话实际末轮编号归类。
+- `valid/requests` 表示有有效计数的成功请求数与本轮实际记录数。命中率为有效请求的 `sum(cached_tokens) / sum(prompt_tokens)`。未上报、计数异常或失败的请求不参与分子和分母。整轮均无有效计数时显示 `N/A`。
+- 请确认服务及中间代理返回 `usage.prompt_tokens_details.cached_tokens` 和 `usage.prompt_tokens`。vLLM 可在服务启动时设置 [`--enable-prompt-tokens-details`](https://docs.vllm.ai/en/stable/cli/serve/#--enable-prompt-tokens-details)。原始计数保存在 `mtbench_details.jsonl` 的 `extra_perf_data` 中。
+- 逐轮表展示 API 上报的总缓存命中率。并发会话的不同轮次可能重叠，服务端 `/metrics` 的 HBM 和 External 计数仅在整场汇总中分开展示。`--no_prefix_metrics` 同时关闭两种统计。
+
 会话内串行，`--concurrency` 控制并发会话数。`--repeat` 每次重跑整批会话。
 生成的 JSONL 保存在 `DATASET_PATH`，具体文件见日志。合成预设回答使用 GSM8K 语料截取或填充，仅用于性能测试。
 变长参数 `--length_*` 作用于首问。按固定长度估算，末轮含输出的正文预算约为

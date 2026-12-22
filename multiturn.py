@@ -106,13 +106,15 @@ def write_dialogues(path, dialogues, mode):
                 expected_requests=sessions if mode == "last" else turns)
 
 
-def write_configs(root, dataset, mode, model):
+def write_configs(root, dataset, mode, model, *, collect_usage=False):
     """Use private task configs without replacing AISBench's built-in files."""
     (root / "models").mkdir(exist_ok=True)
     (root / "datasets").mkdir(exist_ok=True)
+    module, chat = ("aisbench_cache_chat", "CacheUsageChat") if collect_usage else (
+        "ais_bench.benchmark.models", "VLLMCustomAPIChat")
     (root / "models/mt_chat.py").write_text(
-        "from ais_bench.benchmark.models import VLLMCustomAPIChat\n"
-        f"models = [dict(type=VLLMCustomAPIChat, **{model!r})]\n", encoding="utf-8")
+        f"from {module} import {chat}\n"
+        f"models = [dict(type={chat}, **{model!r})]\n", encoding="utf-8")
     # AISBench 3.1.20260630 的 infer_last 拼接 list + PromptList 会递归。
     # GenInferencer 一次渲染整个多轮模板，保留历史并省略最后一个 BOT。
     inferencer = ("mtbench_datasets[0]['infer_cfg']['inferencer'] = dict(type=GenInferencer)\n"

@@ -16,7 +16,7 @@ from transformers import AutoTokenizer
 import multiturn
 from config import *
 from generate_dataset import create_multi_prefix_dataset, parse_prefix_ratio
-from save_file import get_data, save_csv, save_log
+from save_file import experiment_folder, get_data, save_csv, save_log
 from cal_prefix_hit_rate import *
 logging.getLogger().setLevel(logging.INFO)
 
@@ -223,16 +223,23 @@ def save_result(request_rate, npu_num, repeat_rate, *, dialogue_stats=None, log_
 
 def run_logged(command):
     """将输出同步到控制台和两份日志，保留 AISBench 退出码。"""
+    # AISBench 子进程也需要能够导入封装提供的 CacheUsageChat。
+    env = os.environ.copy()
+    module_dir = str(Path(__file__).resolve().parent)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (module_dir, env.get("PYTHONPATH"))))
+    folder = None
     with open("aisbench.log", "a", encoding="utf-8", buffering=1) as log, \
             open("aisbench_all.log", "a", encoding="utf-8", buffering=1) as all_log, \
-            subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, encoding="utf-8", errors="replace") as proc:
         for line in proc.stdout:
+            folder = experiment_folder(line) or folder
             sys.stdout.write(line)
             log.write(line)
             all_log.write(line)
     if proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, command)
+    return folder
 
 
 def run_multiturn_phase(args, root, dataset, stats, repeat_rate, warmup=False):
@@ -247,17 +254,23 @@ def run_multiturn_phase(args, root, dataset, stats, repeat_rate, warmup=False):
                  url=URL, stream=args.test_type == "stream", request_rate=rate, retry=2,
                  max_out_len=1 if warmup else args.output_len, batch_size=concurrency,
                  generation_kwargs=generation)
-    multiturn.write_configs(root, dataset, stats["infer_mode"], model)
+    collect_usage = args.prefix_metrics and not warmup
+    multiturn.write_configs(root, dataset, stats["infer_mode"], model, collect_usage=collect_usage)
     command = ["ais_bench", "--config-dir", str(root), "--models", "mt_chat", "--datasets",
                "mt_dialogues", "--mode", "perf", "--summarizer", DEFAULT_PERFORMANCE_TEST,
                "--work-dir", OUTPUT_DIR, "--debug", "--num-warmups", "0"]
     logging.info("多轮%s %s，数据集 %s", "预热" if warmup else "测试", stats, dataset)
     logging.info("执行 %s", shlex.join(command))
+    folders = []
     with prefix_cache_metrics(args.prefix_metrics):
         for index in range(1 if warmup else args.repeat):
             logging.info("Execution rounds: %s", index + 1)
             offset = os.path.getsize("aisbench.log")
-            run_logged(command)
+            folders.append(run_logged(command))
+    if collect_usage:
+        summary = turn_cache_summary(folders, model["abbr"], stats["infer_mode"])
+        print(summary)
+        append_cache_log(summary)
     save_result(rate, args.npu_num, repeat_rate, dialogue_stats=stats, log_offset=offset)
 
 
@@ -462,12 +475,15 @@ def cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tok
         log_lines.append(skipped_pods_line)
 
     print("\n".join(console_lines))
+    append_cache_log("\n".join(log_lines))
 
+
+def append_cache_log(text):
     try:
         with open("aisbench.log", "a", encoding="utf-8") as log_file:
-            log_file.write("\n" + "\n".join(log_lines) + "\n")
+            log_file.write("\n" + text + "\n")
         with open("aisbench_all.log", "a", encoding="utf-8") as all_log_file:
-            all_log_file.write("\n" + "\n".join(log_lines) + "\n")
+            all_log_file.write("\n" + text + "\n")
     except OSError as error:
         logging.error(f"Failed to write prefix cache information to log files: {error}")
 

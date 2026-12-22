@@ -168,25 +168,42 @@ class MultiturnTests(unittest.TestCase):
             model = (root / "models/mt_chat.py").read_text()
             dataset = (root / "datasets/mt_dialogues.py").read_text()
             self.assertIn("'stream': False", model)
+            self.assertIn("CacheUsageChat", model)
             self.assertIn("'max_out_len': 9", model)
             self.assertIn("mtbench_datasets", dataset)
             self.assertIn("['infer_mode'] = 'every'", dataset)
             self.assertNotIn("gsm8k", " ".join(command))
             calls.append(list(multiturn.read_dialogues(root / "dialogues.jsonl")))
+            return f"exp{len(calls)}"
 
         with patch.object(wrapper, "run_logged", side_effect=capture), \
                 patch.object(wrapper, "get_pod_metrics_info", return_value=({}, {}, {}, {})) as fetch, \
                 patch.object(wrapper, "cal_prefix_hit_info") as summarize, \
+                patch.object(wrapper, "turn_cache_summary", return_value="by turn") as by_turn, \
+                patch.object(wrapper, "append_cache_log") as append, \
                 patch.object(wrapper.os.path, "getsize", return_value=12), \
                 patch.object(wrapper, "save_result") as save, \
                 patch.object(wrapper, "symlink_force", side_effect=AssertionError):
             wrapper.run_multiturn(args, 0, 1)
         self.assertEqual(fetch.call_count, 2)
         summarize.assert_called_once()
+        by_turn.assert_called_once_with(["exp1", "exp2"], "vllm-multiturn-text", "every")
+        append.assert_called_once_with("by turn")
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0], calls[1])
         save.assert_called_once()
         self.assertEqual(save.call_args.kwargs["dialogue_stats"]["expected_requests"], 5)
+
+    def test_warmup_and_disabled_metrics_skip_usage_collection(self):
+        for warmup, extra in ((True, []), (False, ["--no_prefix_metrics"])):
+            args = wrapper.parse_arguments(["--turns", "2", *extra])
+            with self.subTest(warmup=warmup), \
+                    patch.object(wrapper, "run_logged"), patch.object(wrapper, "save_result"), \
+                    patch.object(wrapper.os.path, "getsize", return_value=0), \
+                    patch.object(wrapper, "prefix_cache_metrics"), patch.object(wrapper, "turn_cache_summary") as report:
+                wrapper.run_multiturn_phase(args, self.root, self.path, {"infer_mode": "every"}, 0, warmup)
+                self.assertIn("VLLMCustomAPIChat", (self.root / "models/mt_chat.py").read_text())
+                report.assert_not_called()
 
     def test_last_turn_uses_full_template_once(self):
         multiturn.write_configs(self.root, self.path, "last", {})

@@ -1,6 +1,10 @@
+import json
 import logging
 import re
+from collections import defaultdict
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 import requests
 
 logging.getLogger().setLevel(logging.INFO)
@@ -123,3 +127,79 @@ def get_prefix_queries_total(ip_address, port, model_name=None):
 def get_prefix_hits_total(ip_address, port, model_name=None):
     """获取命中token总数，返回 (normal, external) 两个 {engine: tokens}。"""
     return _get_prefix_cache_metrics(ip_address, port, 'hits', model_name)
+
+
+@dataclass
+class _TurnUsage:
+    requests: int = 0
+    valid: int = 0
+    hits: int = 0
+    prompts: int = 0
+
+    def add(self, row):
+        self.requests += 1
+        usage = row.get("extra_perf_data")
+        if row.get("success") is not True or not isinstance(usage, dict):
+            return
+        hits = usage.get("cached_tokens")
+        prompts = usage.get("usage_prompt_tokens")
+        if type(hits) is int and type(prompts) is int and prompts > 0 and 0 <= hits <= prompts:
+            self.valid += 1
+            self.hits += hits
+            self.prompts += prompts
+
+
+def _turn_number(row, mode):
+    # GenInferencer reports turn_id=0 in last mode, even for a long history.
+    turn = row.get("turn_id")
+    if mode != "last" and type(turn) is int and turn >= 0:
+        return turn + 1
+    messages = row.get("input")
+    if isinstance(messages, list):
+        return sum(isinstance(msg, dict) and msg.get("role") == "user" for msg in messages)
+    return None
+
+
+def turn_cache_summary(folders, model_abbr, mode):
+    """Group actual requests by conversation turn, across all completed repeats."""
+    turns = defaultdict(_TurnUsage)
+    skipped = 0
+    seen = set()
+    for folder in folders:
+        if not folder or folder in seen:
+            logging.warning("缺少独立的 AISBench 输出目录，跳过此次重复测试的逐轮统计")
+            continue
+        seen.add(folder)
+        path = Path(folder) / "performances" / model_abbr / "mtbench_details.jsonl"
+        try:
+            with path.open(encoding="utf-8") as source:
+                for line in source:
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        skipped += 1
+                        continue
+                    number = _turn_number(row, mode) if isinstance(row, dict) else None
+                    if not number:
+                        skipped += 1
+                        continue
+                    turns[number].add(row)
+        except (OSError, UnicodeError) as error:
+            logging.warning("读取逐轮缓存统计失败 %s: %s", path, error)
+
+    lines = ["Prefix cache hit summary by turn (API usage)",
+             f"{'turn':<10}{'valid/requests':<20}{'hit_rate':<16}cached/prompt tokens"]
+    for number, usage in sorted(turns.items()):
+        coverage = f"{usage.valid}/{usage.requests}"
+        rate = format(usage.hits / usage.prompts, ".2%") if usage.valid else "N/A"
+        tokens = f"{usage.hits}/{usage.prompts}" if usage.valid else "N/A"
+        lines.append(f"{number:<10}{coverage:<20}{rate:<16}{tokens}")
+    if not turns:
+        lines.append("N/A (no turn details)")
+    if skipped:
+        lines.append(f"Skipped invalid or unassigned records: {skipped}")
+    if any(t.valid < t.requests for t in turns.values()):
+        lines.append("Only successful requests with valid prompt_tokens and cached_tokens are counted.")
+    return "\n".join(lines)

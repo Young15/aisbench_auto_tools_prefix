@@ -7,6 +7,7 @@ import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -197,6 +198,60 @@ class CacheSnapshotTests(unittest.TestCase):
         self.assertEqual(actual[0], {'127.0.0.1:7100': {0: 100}, '127.0.0.1:7101': {1: 100}})
         self.assertEqual(actual[2], {'127.0.0.1:7100': {0: 20}, '127.0.0.1:7101': {1: 20}})
         self.assertEqual(self.fetch.call_count, 2)
+
+
+class TurnCacheTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def details(self, name, rows):
+        folder = self.root / name
+        path = folder / "performances/chat/mtbench_details.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return folder
+
+    @staticmethod
+    def row(turn, hits, tokens, **kwargs):
+        return dict(turn_id=turn, success=True, extra_perf_data={
+            "cached_tokens": hits, "usage_prompt_tokens": tokens}, **kwargs)
+
+    def test_out_of_order_turns_and_repeats_are_token_weighted(self):
+        a = self.details("a", [self.row(1, 30, 40), self.row(0, 0, 10), self.row(0, 5, 10)])
+        b = self.details("b", [self.row(0, 15, 80), self.row(1, 10, 60)])
+        report = metrics.turn_cache_summary([a, b], "chat", "every")
+        self.assertEqual([s.split() for s in report.splitlines()[2:]], [
+            ["1", "3/3", "20.00%", "20/100"], ["2", "2/2", "40.00%", "40/100"]])
+
+    def test_last_groups_by_actual_conversation_length(self):
+        messages = [{"role": role} for role in ("user", "assistant", "user", "assistant", "user")]
+        folder = self.details("last", [
+            self.row(0, 18, 20, input=messages), self.row(0, 10, 20, input=messages[:3])])
+        report = metrics.turn_cache_summary([folder], "chat", "last")
+        self.assertEqual([s.split() for s in report.splitlines()[2:]], [
+            ["2", "1/1", "50.00%", "10/20"], ["3", "1/1", "90.00%", "18/20"]])
+
+    def test_missing_and_invalid_counts_do_not_become_misses(self):
+        failed = self.row(1, 9, 10)
+        failed["success"] = False
+        folder = self.details("invalid", [
+            self.row(0, None, 10), self.row(0, True, 10), self.row(0, -1, 10),
+            self.row(0, 11, 10), self.row(0, 0, 0), self.row(0, 1, None, input_tokens=20),
+            failed, self.row(1, 0, 12), self.row(1, None, 12)])
+        lines = metrics.turn_cache_summary([folder], "chat", "every_with_gt").splitlines()
+        self.assertEqual(lines[2].split(), ["1", "0/6", "N/A", "N/A"])
+        self.assertEqual(lines[3].split(), ["2", "1/3", "0.00%", "0/12"])
+
+    def test_missing_file_and_invalid_records_are_unavailable(self):
+        folder = self.details("invalid", [None, {"turn_id": -1}])
+        with (folder / "performances/chat/mtbench_details.jsonl").open("a") as out:
+            out.write("{")
+        with self.assertLogs(level="WARNING"):
+            report = metrics.turn_cache_summary([self.root / "missing", folder], "chat", "every")
+        self.assertIn("N/A", report)
+        self.assertIn("unassigned records: 3", report)
 
 
 class HttpBoundaryTests(unittest.TestCase):

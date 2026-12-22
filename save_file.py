@@ -95,6 +95,14 @@ def _get_field_name(keyword):
     return name_map.get(keyword, [])
 
 
+def experiment_folder(line):
+    if "Current exp folder" in line:
+        match = re.search(r"Current exp folder:\s*(.+)$", _ANSI_ESCAPE.sub("", line))
+        if match:
+            return match.group(1).strip()
+    return None
+
+
 def get_data(aisbench_log, req_rate, npu_num, repeat_rate, *, log_offset=0, multiturn=False):
     log_dir = ""
     # 多轮非流式等场景没有 TPOT。留空缺失项，避免把占位值当成实测数据。
@@ -103,10 +111,7 @@ def get_data(aisbench_log, req_rate, npu_num, repeat_rate, *, log_offset=0, mult
         with open(aisbench_log, 'r') as f_streaming:
             f_streaming.seek(log_offset)
             for line in f_streaming:
-                if "Current exp folder" in line:
-                    matches = re.search(r"Current exp folder:\s*(.+)$", line)
-                    if matches:
-                        log_dir = matches.group(1).strip()
+                log_dir = experiment_folder(line) or log_dir
                 row_name, row_values = _get_metric_row(line)
                 if multiturn and row_name == "Failed Requests":
                     metrics["failed_req"] = _extract_value(row_values, r'(\d+)', 0, 1)
