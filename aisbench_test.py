@@ -3,17 +3,24 @@ import sys
 import argparse
 import re
 import logging
+import math
+from pathlib import Path
+import shlex
 import subprocess
+import tempfile
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from transformers import AutoTokenizer
+
+import multiturn
 from config import *
-from generate_dataset import *
+from generate_dataset import create_multi_prefix_dataset, parse_prefix_ratio
 from save_file import get_data, save_csv, save_log
 from cal_prefix_hit_rate import *
 logging.getLogger().setLevel(logging.INFO)
 
 
-def parse_arguments():
+def parse_arguments(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--input_len', type=int, default=3500, help="input token length")
     parser.add_argument("--output_len", type=str, default="1500", help="output token length")
@@ -26,7 +33,12 @@ def parse_arguments():
     parser.add_argument("--enable_think", action='store_true', default=False, help="enable thinking for ds v3.1")
     parser.add_argument("--test_accuracy", action='store_true', default=False, help="test accuracy")
     parser.add_argument("--npu_num", type=int, default=1, help="npu numbers")
-    parser.add_argument("--dataset_type", type=str, default="normal", help="normal or prefix_cache")
+    parser.add_argument("--dataset_type", choices=("normal", "prefix_cache", "multiturn", "multi_turn"),
+                        default="normal", help="normal, prefix_cache or multiturn")
+    parser.add_argument("--turns", type=int, help="turns per generated session (multiturn default: 3)")
+    parser.add_argument("--turn_input_len", type=int, help="new user tokens after turn 1 (default: input_len)")
+    parser.add_argument("--infer_mode", choices=("every", "every_with_gt", "last"),
+                        help="multiturn history mode (default: every)")
     parser.add_argument("--prefix_num", type=int, default=1, help="prefix numbers")
     parser.add_argument("--repeat_rate", type=str, default="0", help="dataset repeat rate")
     parser.add_argument("--prefix_test", action='store_true', default=False, help="test prefix dataset firstly")
@@ -40,7 +52,58 @@ def parse_arguments():
                         help="clear the corpus usage record (picked_ids.txt) before generating")
     parser.add_argument("--reverse_dataset", action='store_true', default=False,
                         help="generate a reversed-order dataset copy (block = prefix_num)")
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    args.multiturn = args.dataset_type in ("multiturn", "multi_turn") or args.turns is not None
+    if not args.multiturn:
+        if args.turn_input_len is not None or args.infer_mode is not None:
+            parser.error("--turn_input_len 和 --infer_mode 需要 --dataset_type multiturn 或 --turns")
+        return args
+    validate_multiturn_args(args, parser)
+    return args
+
+
+def validate_multiturn_args(args, parser):
+    if args.dataset_type != "prefix_cache":
+        args.dataset_type = "multiturn"
+    if args.test_accuracy:
+        parser.error("多轮对话仅支持性能测试，不能使用 --test_accuracy")
+    if args.dataset != "none" and (args.turns is not None or args.turn_input_len is not None
+                                  or args.dataset_type == "prefix_cache"):
+        parser.error("指定多轮数据集时按文件读取完整会话，不能设置生成轮数、轮长或前缀")
+    if args.prefix_test and args.dataset_type != "prefix_cache":
+        parser.error("多轮前缀预热请使用 --dataset_type prefix_cache --turns N --prefix_test")
+    try:
+        ratio = parse_prefix_ratio(args.repeat_rate)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.dataset_type == "prefix_cache" and ratio <= 0:
+        parser.error("多轮 prefix_cache 需要指定正的 --repeat_rate")
+    if args.dataset_type != "prefix_cache" and ratio:
+        parser.error("设置公共前缀比例请使用 --dataset_type prefix_cache --turns N")
+    if args.test_type not in ("text", "stream"):
+        parser.error("--test_type 仅支持 text 或 stream")
+    try:
+        args.output_len = int(args.output_len)
+        args.concurrency = int(args.concurrency)
+        args.request_rate = float(args.request_rate)
+    except ValueError:
+        parser.error("多轮测试要求 --output_len 和 --concurrency 为整数，--request_rate 为数值")
+    if not math.isfinite(args.request_rate) or args.request_rate < 0:
+        parser.error("--request_rate 必须是非负有限数值")
+    args.infer_mode = args.infer_mode or "every"
+    if args.dataset == "none":
+        if args.turns is None:
+            args.turns = 3
+        if args.turns < 2:
+            parser.error("多轮测试需要 --turns >= 2")
+        if args.turn_input_len is None:
+            args.turn_input_len = args.input_len
+    for key in ("output_len", "concurrency", "repeat", "npu_num", "data_num", "input_len",
+                "turn_input_len", "prefix_num", "dp"):
+        value = getattr(args, key)
+        if value is not None and value < 1:
+            parser.error(f"--{key} 必须为正整数")
+
 
 def symlink_force(target, link_name):
     logging.info(f"make symlink: {link_name} ==> {target}")
@@ -54,7 +117,7 @@ def symlink_force(target, link_name):
             raise e
 
 def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_path, prefix_num, repeat_rate, seed,
-                         length_mean=None, length_std=None, length_min=None, length_max=None):
+                         length_mean=None, length_std=None, length_min=None, length_max=None, dp=1):
     if not os.path.exists(dataset_path):
         logging.warning(f"dataset work path {dataset_path} not exist. creating it automatically.")
         os.makedirs(dataset_path, exist_ok=True)
@@ -98,11 +161,11 @@ def generate_aisbench_command(DEFAULT_PERFORMANCE_TEST):
         ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --mode perf --summarizer {DEFAULT_PERFORMANCE_TEST} --work-dir {OUTPUT_DIR} --debug --num-warmups 0 2>&1 | tee -a aisbench.log | tee -a aisbench_all.log"
     return ais_bench_cmd
 
-def write_reversed_dataset(src_file, block):
+def write_reversed_dataset(src_file, block, dst_dir=None):
     """按 block 行分块，第 1、3、5… 块整块逆序（首组即逆序），写出副本（只缓冲一块，不整包读入）"""
     name = os.path.splitext(os.path.basename(src_file))[0] + ".reversed.jsonl"
     try:
-        out = open(os.path.join(DATASET_PATH, name), "wb")
+        out = open(os.path.join(dst_dir or DATASET_PATH, name), "wb")
     except OSError:
         # 数据集目录不可写时回退到当前目录；仍不可写则直接抛出，不做顺序降级
         out = open(os.path.join(os.getcwd(), name), "wb")
@@ -134,12 +197,94 @@ def generate_test_dataset(src_file, dst_dir, reverse_dataset=False, block_size=1
     symlink_force(src_file, dst_file)
     return dst_file
 
-def save_result(request_rate, npu_num, repeat_rate):
+def save_result(request_rate, npu_num, repeat_rate, *, dialogue_stats=None, log_offset=0):
     aisbench_log_dir = "aisbench.log"
     filename = "aisbench_result.csv"
-    ans, log_dir=get_data(aisbench_log_dir,request_rate,npu_num,repeat_rate)
+    ans, log_dir = get_data(aisbench_log_dir, request_rate, npu_num, repeat_rate,
+                            log_offset=log_offset, multiturn=dialogue_stats is not None)
     save_log(aisbench_log_dir, log_dir)
+    if dialogue_stats:
+        ans.update(dialogue_stats)
+        if ans["total_req"] is None:
+            raise RuntimeError("未解析到本次 AISBench 的 Total Requests，请检查 aisbench.log")
+        if DEFAULT_PERFORMANCE_TEST == "default_perf" and ans["total_req"] != ans["expected_requests"]:
+            logging.warning("多轮请求数与预期不符，实际 %s，预期 %s，请检查失败请求和日志",
+                            ans["total_req"], ans["expected_requests"])
     save_csv(ans, filename)
+
+
+def run_logged(command):
+    """将输出同步到控制台和两份日志，保留 AISBench 退出码。"""
+    with open("aisbench.log", "a", encoding="utf-8", buffering=1) as log, \
+            open("aisbench_all.log", "a", encoding="utf-8", buffering=1) as all_log, \
+            subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, encoding="utf-8", errors="replace") as proc:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            log.write(line)
+            all_log.write(line)
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, command)
+
+
+def run_multiturn_phase(args, root, dataset, stats, repeat_rate, warmup=False):
+    warmup_concurrency = args.prefix_num if args.dp == 1 else args.dp
+    concurrency = warmup_concurrency if warmup else args.concurrency
+    rate = 0 if warmup else args.request_rate
+    generation = dict(temperature=0, ignore_eos=True)
+    if args.enable_think:
+        generation["chat_template_kwargs"] = dict(enable_thinking=True)
+    model = dict(attr="service", abbr=f"vllm-multiturn-{args.test_type}", path=MODEL_PATH,
+                 model=MODEL_NAME, api_key=API_KEY, host_ip=HOST_IP, host_port=int(HOST_PORT),
+                 url=URL, stream=args.test_type == "stream", request_rate=rate, retry=2,
+                 max_out_len=1 if warmup else args.output_len, batch_size=concurrency,
+                 generation_kwargs=generation)
+    multiturn.write_configs(root, dataset, stats["infer_mode"], model)
+    command = ["ais_bench", "--config-dir", str(root), "--models", "mt_chat", "--datasets",
+               "mt_dialogues", "--mode", "perf", "--summarizer", DEFAULT_PERFORMANCE_TEST,
+               "--work-dir", OUTPUT_DIR, "--debug", "--num-warmups", "0"]
+    logging.info("多轮%s %s，数据集 %s", "预热" if warmup else "测试", stats, dataset)
+    logging.info("执行 %s", shlex.join(command))
+    if args.prefix_test:
+        pods = POD_INFO or [f"{HOST_IP}:{HOST_PORT}"]
+        before = get_pod_metrics_info(pods)
+    for index in range(1 if warmup else args.repeat):
+        logging.info("Execution rounds: %s", index + 1)
+        offset = os.path.getsize("aisbench.log")
+        run_logged(command)
+    if args.prefix_test:
+        cal_prefix_hit_info(*before, *get_pod_metrics_info(pods))
+    save_result(rate, args.npu_num, repeat_rate, dialogue_stats=stats, log_offset=offset)
+
+
+def run_multiturn(args, repeat_rate, reverse_block):
+    with tempfile.TemporaryDirectory(prefix="aisbench-multiturn-") as tmp:
+        root = Path(tmp)
+        if args.dataset != "none":
+            dataset = root / "dialogues.jsonl"
+            dialogues = multiturn.read_dialogues(args.dataset)
+        else:
+            Path(DATASET_PATH).mkdir(parents=True, exist_ok=True)
+            first_questions = None
+            if args.dataset_type == "prefix_cache":
+                prefix, first = create_gsm8k_dataset(
+                    args.dataset_type, args.input_len, args.data_num, MODEL_PATH, DATASET_PATH,
+                    args.prefix_num, repeat_rate, args.seed, args.length_mean, args.length_std,
+                    args.length_min, args.length_max, dp=args.dp)
+                first_questions = multiturn.gsm8k_questions(first)
+            tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
+            dialogues = multiturn.generate_dialogues(args, tokenizer, first_questions)
+            dataset = Path(DATASET_PATH) / f"{root.name}-{args.data_num}x{args.turns}.jsonl"
+        stats = multiturn.write_dialogues(dataset, dialogues, args.infer_mode)
+        if args.reverse_dataset:
+            dataset = Path(write_reversed_dataset(dataset, reverse_block, dataset.parent))
+        if args.prefix_test:
+            warmup = root / "warmup.jsonl"
+            questions = (([q], None) for q in multiturn.gsm8k_questions(prefix))
+            warmup_stats = multiturn.write_dialogues(warmup, questions, "every")
+            run_multiturn_phase(args, root, warmup, warmup_stats, repeat_rate, warmup=True)
+        run_multiturn_phase(args, root, dataset, stats, repeat_rate)
+
 
 def modify_aisbench_api(concurrency, output_len, request_rate_param=None):
     if request_rate_param is None:
@@ -417,6 +562,10 @@ if __name__ == '__main__':
     logging.info(f"length_min: {length_min}")
     logging.info(f"length_max: {length_max}")
 
+    if args.multiturn:
+        run_multiturn(args, repeat_rate, reverse_block)
+        sys.exit(0)
+
     # 区分流式和非流式
     if test_type == "text":
         api_test_type = "VLLMCustomAPIChat"
@@ -430,7 +579,7 @@ if __name__ == '__main__':
 
     if dataset_path_input == "none":
         src_file_prefix,src_file_data = create_gsm8k_dataset(dataset_type, input_len, data_num, MODEL_PATH, DATASET_PATH, prefix_num, repeat_rate, seed,
-                                                              length_mean, length_std, length_min, length_max)
+                                                              length_mean, length_std, length_min, length_max, dp=dp)
     else:
         # 指定数据集路径逻辑
         if not os.path.exists(dataset_path_input):

@@ -95,18 +95,22 @@ def _get_field_name(keyword):
     return name_map.get(keyword, [])
 
 
-def get_data(aisbench_log, req_rate, npu_num, repeat_rate):
+def get_data(aisbench_log, req_rate, npu_num, repeat_rate, *, log_offset=0, multiturn=False):
     log_dir = ""
-    metrics = dict(DEFAULT_METRICS)
+    # 多轮非流式等场景没有 TPOT。留空缺失项，避免把占位值当成实测数据。
+    metrics = dict.fromkeys(DEFAULT_METRICS) if multiturn else dict(DEFAULT_METRICS)
     try:
         with open(aisbench_log, 'r') as f_streaming:
-            txt = f_streaming.readlines()
-            for line in txt:
+            f_streaming.seek(log_offset)
+            for line in f_streaming:
                 if "Current exp folder" in line:
                     matches = re.search(r"Current exp folder:\s*(.+)$", line)
                     if matches:
                         log_dir = matches.group(1).strip()
                 row_name, row_values = _get_metric_row(line)
+                if multiturn and row_name == "Failed Requests":
+                    metrics["failed_req"] = _extract_value(row_values, r'(\d+)', 0, 1)
+                    continue
                 if row_name == "Max Concurrency":
                     matches = re.findall(r"[\w']+", row_values)
                     if matches:

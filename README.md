@@ -17,6 +17,8 @@
 
 5、利用本工具生成数据集
 
+6、[多轮对话性能测试](#多轮对话性能测试)，可生成会话、回放自有对话或预热首轮公共前缀
+
 # 使用方法
 
 进入带[aisbench](https://github.com/AISBench/benchmark)的环境，下载本工具（mindie/vllm镜像均已打包aisbench） -> 修改本工具的config.py -> 运行python命令
@@ -76,12 +78,15 @@ POD_INFO = []
 | --concurrency | int |系统最大并发数 |
 | --request_rate | float |请求频率，默认0  |
 | --test_type | str |text or stream，测试流式or非流式，默认流式即stream |
-| --dataset | str | 数据集路径，可指定测试数据集，仅限gsm8k格式 |
+| --dataset | str | 单轮使用 GSM8K。多轮支持 MTBench、ShareGPT 和纯文本 messages |
 | --repeat | int | 单条命令的测试次数，默认值1，注：数据采集功能只能采集最后一次测试数据 |
 | --enable_think | bool | DeepSeek V3.1模型开启think功能，默认值false |
 | --test_accuracy | bool | 测试精度，仅支持gsm8k数据集，默认值false |
 | --npu_num | int | npu卡数，用于计算单卡吞吐，默认值1 |
-| --dataset_type| str | normal or prefix_cache，一般数据集or带前缀数据集，默认值normal|
+| --dataset_type| str | normal、prefix_cache 或 multiturn，默认 normal |
+| --turns | int | 生成的每个会话轮数，至少 2。指定后开启多轮，multiturn 默认 3 轮 |
+| --turn_input_len | int | 多轮中第二轮起每轮新增用户正文的目标 token 数，默认等于 input_len |
+| --infer_mode | str | 多轮推理模式，支持 every（默认）、every_with_gt 和 last |
 | --prefix_num | int | 前缀个数，默认值1 |
 | --repeat_rate| str | 数据集前缀重复率，默认值0.5，支持格式：百分比如 "50%" 或小数如 "0.5" |
 | --prefix_test| bool | 是否在全量数据集测试前，先测试一遍前缀，默认值false|
@@ -93,6 +98,57 @@ POD_INFO = []
 | --length_min | int|输入长度最小值|
 | --length_max | int|输入长度最大值|
 | --reset_corpus | bool | 压测前清理数据集已使用记录（picked_ids.txt），默认 false |
+
+### 多轮对话性能测试
+
+按上文配置 `config.py`。多轮路径使用 AISBench 的 `--config-dir` 和内置 `mtbench_gen`，无需改动 AISBench 安装目录。
+已用 `ais-bench-benchmark==3.1.20260630` 验证。服务需支持 `/v1/chat/completions`。支持 `--test_type stream` 和 `text`，不支持 `--test_accuracy`。
+参见 [AISBench 多轮测评指南](https://ais-bench-benchmark.readthedocs.io/en/latest/advanced_tutorials/multiturn_benchmark.html)。
+
+**生成 2 个会话，每个 3 轮。** 首问 2048 token，后续每轮新增 128 token，每轮最多生成 64 token。
+
+```bash
+python3 aisbench_test.py --dataset_type multiturn --data_num 2 --turns 3 \
+    --input_len 2048 --turn_input_len 128 --output_len 64 --concurrency 2
+```
+
+| `--infer_mode` | 后续轮次的历史回答 | 上例预期请求数 |
+| --- | --- | --- |
+| `every` | 使用本次服务实际生成的回答，逐轮发送 | 6 |
+| `every_with_gt` | 使用数据集预设回答，逐轮发送 | 6 |
+| `last` | 携带全部预设历史，只发送最后一个问题 | 2 |
+
+会话内串行，`--concurrency` 控制并发会话数。`--repeat` 每次重跑整批会话。
+生成的 JSONL 保存在 `DATASET_PATH`，具体文件见日志。合成预设回答使用 GSM8K 语料截取或填充，仅用于性能测试。
+变长参数 `--length_*` 作用于首问。按固定长度估算，末轮含输出的正文预算约为
+`input_len + (turns - 1) * turn_input_len + turns * output_len`，还需为聊天模板预留上下文空间。
+
+**回放已有会话。** 将下例保存为 `dialogues.jsonl`，每行一个会话。各会话轮数可以不同。
+
+```json
+{"question_id":1,"prompt":["记住数字 42。","刚才的数字加 1 是多少？"],"reference":["好的，42。","43。"]}
+{"question_id":2,"prompt":["北京在哪个国家？","这个国家的首都是哪里？"],"reference":["中国。","北京。"]}
+```
+
+```bash
+python3 aisbench_test.py --dataset_type multiturn --dataset dialogues.jsonl \
+    --infer_mode every_with_gt --output_len 64 --concurrency 2
+```
+
+- 支持 JSON 数组或 JSONL。MTBench 的问题字段可为 `prompt` 或 `turns`。`every` 可省略 `reference`。提供时应与问题数组等长，末轮回答可填空字符串。
+- 也可用 ShareGPT 的 `conversations`（`from/value`，human、gpt 交替）或 `messages`（`role/content`，user、assistant 交替）。只接收纯文本，允许以用户问题结尾。
+- 工具临时转为 MTBench，保持 `--output_len` 生效。读取文件全部会话，忽略 `--data_num`，无需指定 `--turns` 或 `--turn_input_len`。
+
+**多轮首问共享前缀。** 使用原有 `prefix_cache` 加 `--turns`。预热仅发送公共前缀，正式测试从首问开始。逆序操作以完整会话为单位。
+
+```bash
+python3 aisbench_test.py --dataset_type prefix_cache --turns 3 --data_num 8 \
+    --input_len 2048 --turn_input_len 128 --output_len 64 --concurrency 2 \
+    --prefix_num 2 --repeat_rate 50% --prefix_test
+```
+
+`aisbench_result.csv` 增加 `infer_mode`、`sessions`（会话数）、`turns`（所有会话总轮数）、`expected_requests`（整批预期请求数）和 `failed_req`（失败请求数）。
+`total_req` 为 AISBench 实际统计的请求数，稳态模式只统计稳态阶段。`input_len` 是含历史的平均输入长度。可在输出目录的 `*_details.jsonl` 中检查实际请求内容。
 
 ### ※ 数据集生成逻辑
 
