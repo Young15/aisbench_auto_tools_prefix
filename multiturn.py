@@ -116,6 +116,8 @@ def write_configs(root, dataset, mode, model, *, collect_usage=False, history_mo
         module, chat = "aisbench_cache_chat", "StrictTokenChat"
     elif collect_usage:
         module, chat = "aisbench_cache_chat", "CacheUsageChat"
+    elif model.get("turn_interval"):
+        module, chat = "aisbench_cache_chat", "TurnIntervalChat"
     else:
         module, chat = "ais_bench.benchmark.models", "VLLMCustomAPIChat"
     (root / "models/mt_chat.py").write_text(

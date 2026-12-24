@@ -88,6 +88,7 @@ POD_INFO = []
 | --turn_input_len | int | 多轮中第二轮起每轮新增用户正文的目标 token 数，默认等于 input_len |
 | --strict_token_length | bool | 多轮 every 模式按完整 prompt 控制长度，并核验服务端 token 数和逐轮历史 ID。默认关闭 |
 | --history_mode | str | `text`（默认）回填回答文本，`token_ids` 回填原始 ID 并自动启用严格校验 |
+| --turn_interval | float | 同一会话两轮之间额外等待的秒数，默认 0。支持小数，例如 0.5 |
 | --infer_mode | str | 多轮推理模式，支持 every（默认）、every_with_gt 和 last |
 | --prefix_num | int | 前缀个数，默认值1 |
 | --repeat_rate| str | 数据集前缀重复率，默认值0.5，支持格式：百分比如 "50%" 或小数如 "0.5" |
@@ -121,6 +122,18 @@ python3 aisbench_test.py --dataset_type multiturn --data_num 2 --turns 3 \
 | `every` | 使用本次服务实际生成的回答，逐轮发送 | 6 |
 | `every_with_gt` | 使用数据集预设回答，逐轮发送 | 6 |
 | `last` | 携带全部预设历史，只发送最后一个问题 | 2 |
+
+**轮间等待。** `--turn_interval 1` 表示上一轮响应结束后，下一轮请求额外等待 1 秒。3 轮会话共等待 2 次。各会话独立等待，首轮、末轮结束后、前缀预热和 `last` 模式均不等待。
+等待时间计入整场耗时，会影响整体吞吐，不计入单次请求的 TTFT 和 E2EL。`aisbench_result.csv` 的 `turn_interval` 列记录配置生效的秒数。
+
+例如，固定 3073 个输出 token 测试 Decode KV 的跨轮复用。将 `--turn_interval 1` 改为 `--turn_interval 0` 即可进行无等待对照。
+
+```bash
+python3 aisbench_test.py --dataset_type multiturn --data_num 1 --turns 3 \
+    --input_len 4096 --turn_input_len 4095 --output_len 3073 \
+    --concurrency 1 --request_rate 0 --test_type stream --infer_mode every \
+    --history_mode token_ids --turn_interval 1
+```
 
 多轮测试默认在正式测试前后各采集一次 `/metrics`，控制台显示 **Prefix cache hit summary**。
 直接运行上面的命令即可统计多轮历史复用，无需指定 `--prefix_test`。指定 `--repeat` 时，汇总覆盖全部重复执行。

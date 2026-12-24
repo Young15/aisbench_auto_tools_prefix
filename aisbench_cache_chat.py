@@ -13,7 +13,20 @@ from strict_tokens import TokenTrace, fit_prompt, fit_token_suffix, prompt_targe
 _history = ContextVar("strict_chat_history")
 
 
-class CacheUsageChat(VLLMCustomAPIChat):
+class TurnIntervalChat(VLLMCustomAPIChat):
+    """Pause the current session before each follow-up, outside HTTP timing and retries."""
+
+    def __init__(self, *, turn_interval=0.0, **kwargs):
+        super().__init__(**kwargs)
+        self.turn_interval = turn_interval
+
+    async def generate(self, input_data, max_out_len, output, **kwargs):
+        if self.turn_interval > 0 and output.turn_id > 0:
+            await asyncio.sleep(self.turn_interval)
+        return await super().generate(input_data, max_out_len, output, **kwargs)
+
+
+class CacheUsageChat(TurnIntervalChat):
     async def _parse_usage(self, json_content, output):
         await super()._parse_usage(json_content, output)
         usage = json_content.get("usage")

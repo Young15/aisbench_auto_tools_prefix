@@ -1,5 +1,6 @@
 """Multi-turn wrapper regression tests. No model, service or AISBench CLI required."""
 from contextlib import redirect_stderr, redirect_stdout
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -33,6 +34,27 @@ class MultiturnTests(unittest.TestCase):
             self.assertFalse(args.multiturn)
             self.assertFalse(args.prefix_metrics)
             self.assertEqual(args.output_len, "1500")
+
+    def test_turn_interval_cli(self):
+        self.assertEqual(wrapper.parse_arguments(["--turns", "3"]).turn_interval, 0)
+        self.assertEqual(wrapper.parse_arguments(["--turns", "3", "--turn_interval", "0.25"]).turn_interval, 0.25)
+        for value in ("-1", "inf", "nan"):
+            with self.subTest(value=value), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                wrapper.parse_arguments(["--turns", "3", "--turn_interval", value])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            wrapper.parse_arguments(["--turn_interval", "1"])
+
+    def test_interval_config_for_unmetered_chat_warmup_and_last(self):
+        for mode, warmup, expected in (("every_with_gt", False, 1), ("every", True, 0), ("last", False, 0)):
+            args = wrapper.parse_arguments(["--turns", "3", "--turn_interval", "1", "--infer_mode", mode,
+                                            "--no_prefix_metrics"])
+            with self.subTest(mode=mode), patch.object(wrapper, "run_logged"), \
+                    patch.object(wrapper.os.path, "getsize", return_value=0), patch.object(wrapper, "save_result") as save:
+                wrapper.run_multiturn_phase(args, self.root, self.path, {"infer_mode": mode}, 0, warmup)
+                self.assertEqual(save.call_args.kwargs["dialogue_stats"]["turn_interval"], expected)
+                model = (self.root / "models/mt_chat.py").read_text()
+                self.assertIn("TurnIntervalChat" if expected else "VLLMCustomAPIChat", model)
+                self.assertEqual("turn_interval" in model, bool(expected))
 
     def test_prefix_metrics_independent_of_warmup(self):
         for options, enabled, warmup in (
@@ -207,12 +229,14 @@ class MultiturnTests(unittest.TestCase):
                 report.assert_not_called()
 
     def test_replay_config_uses_strict_adapter_with_thinking_opt_in(self):
-        args = wrapper.parse_arguments("--turns 3 --history_mode token_ids --enable_think --no_prefix_metrics".split())
+        args = wrapper.parse_arguments("--turns 3 --history_mode token_ids --enable_think --no_prefix_metrics "
+                                       "--turn_interval 1".split())
         with patch.object(wrapper, "run_logged", return_value="exp"), patch.object(wrapper, "save_result"), \
                 patch.object(wrapper.os.path, "getsize", return_value=0), patch.object(wrapper, "verify_run") as verify:
             wrapper.run_multiturn_phase(args, self.root, self.path, {"infer_mode": "every"}, 0)
         model = (self.root / "models/mt_chat.py").read_text()
         self.assertIn("TokenIDChat", model)
+        self.assertIn("'turn_interval': 1.0", model)
         self.assertIn("'enable_thinking': True", model)
         self.assertIn("'retry': 1", model)
         verify.assert_called_once()
@@ -231,6 +255,25 @@ class MultiturnTests(unittest.TestCase):
         self.assertEqual(data["failed_req"], 1)
         self.assertIsNone(data["output_len"])
         self.assertIsNone(data["TPOT avg"])
+
+
+@unittest.skipUnless(importlib.util.find_spec("ais_bench"), "requires the AISBench Python package")
+class TurnIntervalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wait_only_before_followups(self):
+        from ais_bench.benchmark.models.output import RequestOutput
+        from aisbench_cache_chat import CacheUsageChat
+
+        for interval in (0, 1):
+            chat = CacheUsageChat(path="mock", model="mock", generation_kwargs={}, turn_interval=interval)
+            with patch("aisbench_cache_chat.asyncio.sleep") as sleep, patch.object(chat, "text_infer") as send:
+                for turn in (0, 1, 2, 0):
+                    output = RequestOutput(True)
+                    output.turn_id = turn
+                    before = sleep.await_count
+                    await chat.generate("question", 1, output, session=object())
+                    self.assertEqual(sleep.await_count - before, int(interval > 0 and turn > 0))
+                    self.assertNotIn("turn_interval", send.call_args.args[0])
+                self.assertEqual(sleep.await_args_list, [call(1), call(1)] if interval else [])
 
 
 if __name__ == "__main__":

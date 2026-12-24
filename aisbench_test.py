@@ -39,6 +39,8 @@ def parse_arguments(argv=None):
                         default="normal", help="normal, prefix_cache or multiturn")
     parser.add_argument("--turns", type=int, help="turns per generated session (multiturn default: 3)")
     parser.add_argument("--turn_input_len", type=int, help="new user tokens after turn 1 (default: input_len)")
+    parser.add_argument("--turn_interval", type=float, default=0.0,
+                        help="seconds to wait between turns of the same session (default: 0)")
     parser.add_argument("--strict_token_length", action="store_true",
                         help="fit full chat prompts and verify server usage and token-ID history (every mode)")
     parser.add_argument("--history_mode", choices=("text", "token_ids"), default="text",
@@ -65,6 +67,10 @@ def parse_arguments(argv=None):
                         help="generate a reversed-order dataset copy (block = prefix_num)")
     args = parser.parse_args(argv)
     args.multiturn = args.dataset_type in ("multiturn", "multi_turn") or args.turns is not None
+    if not math.isfinite(args.turn_interval) or args.turn_interval < 0:
+        parser.error("--turn_interval 必须是非负有限秒数")
+    if args.turn_interval and not args.multiturn:
+        parser.error("--turn_interval 需要 --dataset_type multiturn 或 --turns")
     if args.history_mode == "token_ids":
         if not args.multiturn or args.infer_mode not in (None, "every"):
             parser.error("--history_mode token_ids 仅支持多轮 every 测试")
@@ -275,7 +281,10 @@ def run_multiturn_phase(args, root, dataset, stats, repeat_rate, warmup=False):
     collect_usage = args.prefix_metrics and not warmup
     strict = args.strict_token_length and not warmup
     history_mode = "text" if warmup else args.history_mode
-    stats = dict(stats, history_mode=history_mode)
+    interval = 0.0 if warmup or stats["infer_mode"] == "last" else args.turn_interval
+    if interval:
+        model["turn_interval"] = interval
+    stats = dict(stats, history_mode=history_mode, turn_interval=interval)
     if history_mode == "token_ids":
         logging.info("原始 ID 回填使用 /v1/completions，请确保服务及代理支持整数 prompt 和 return_token_ids")
         model["abbr"] = f"vllm-multiturn-ids-{args.test_type}"
