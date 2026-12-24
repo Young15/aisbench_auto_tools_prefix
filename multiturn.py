@@ -106,11 +106,13 @@ def write_dialogues(path, dialogues, mode):
                 expected_requests=sessions if mode == "last" else turns)
 
 
-def write_configs(root, dataset, mode, model, *, collect_usage=False):
+def write_configs(root, dataset, mode, model, *, collect_usage=False, history_mode="text"):
     """Use private task configs without replacing AISBench's built-in files."""
     (root / "models").mkdir(exist_ok=True)
     (root / "datasets").mkdir(exist_ok=True)
-    if "strict_lengths" in model:
+    if history_mode == "token_ids":
+        module, chat = "aisbench_cache_chat", "TokenIDChat"
+    elif "strict_lengths" in model:
         module, chat = "aisbench_cache_chat", "StrictTokenChat"
     elif collect_usage:
         module, chat = "aisbench_cache_chat", "CacheUsageChat"

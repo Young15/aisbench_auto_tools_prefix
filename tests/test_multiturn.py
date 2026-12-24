@@ -168,6 +168,7 @@ class MultiturnTests(unittest.TestCase):
             model = (root / "models/mt_chat.py").read_text()
             dataset = (root / "datasets/mt_dialogues.py").read_text()
             self.assertIn("'stream': False", model)
+            self.assertIn("'enable_thinking': False", model)
             self.assertIn("CacheUsageChat", model)
             self.assertIn("'max_out_len': 9", model)
             self.assertIn("mtbench_datasets", dataset)
@@ -204,6 +205,17 @@ class MultiturnTests(unittest.TestCase):
                 wrapper.run_multiturn_phase(args, self.root, self.path, {"infer_mode": "every"}, 0, warmup)
                 self.assertIn("VLLMCustomAPIChat", (self.root / "models/mt_chat.py").read_text())
                 report.assert_not_called()
+
+    def test_replay_config_uses_strict_adapter_with_thinking_opt_in(self):
+        args = wrapper.parse_arguments("--turns 3 --history_mode token_ids --enable_think --no_prefix_metrics".split())
+        with patch.object(wrapper, "run_logged", return_value="exp"), patch.object(wrapper, "save_result"), \
+                patch.object(wrapper.os.path, "getsize", return_value=0), patch.object(wrapper, "verify_run") as verify:
+            wrapper.run_multiturn_phase(args, self.root, self.path, {"infer_mode": "every"}, 0)
+        model = (self.root / "models/mt_chat.py").read_text()
+        self.assertIn("TokenIDChat", model)
+        self.assertIn("'enable_thinking': True", model)
+        self.assertIn("'retry': 1", model)
+        verify.assert_called_once()
 
     def test_last_turn_uses_full_template_once(self):
         multiturn.write_configs(self.root, self.path, "last", {})

@@ -14,18 +14,50 @@ def fit_prompt(tokenizer, messages, target, template_kwargs):
     """Change only the last user text, measuring the complete rendered prompt."""
     if not messages or messages[-1]["role"] != "user":
         raise ValueError("Strict mode requires a final user message")
-    current = messages[-1]
+
+    def render():
+        rendered = tokenizer.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=True, **template_kwargs)
+        return rendered["input_ids"] if isinstance(rendered, Mapping) else rendered
+
+    return _fit_user_text(tokenizer, messages[-1], target, render)
+
+
+def fit_token_suffix(tokenizer, current, target, template_kwargs, last_token):
+    """Render only the separator, new user message and next generation prompt.
+
+    A synthetic assistant marker locates the exact template boundary without
+    decoding or re-rendering any generated tokens from the actual session.
+    """
+    marker = "AISBENCH_PREVIOUS_ASSISTANT_END"
+    messages = [dict(role="user", content="x"), dict(role="assistant", content=marker), current]
+
+    def render():
+        text = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, **template_kwargs)
+        if text.count(marker) != 1:
+            raise ValueError("无法在聊天模板中定位历史回答边界，不能安全拼接原始 ID")
+        suffix = text.split(marker, 1)[1]
+        ids = tokenizer.encode(suffix, add_special_tokens=False)
+        # Some chat templates close the assistant with the model EOS token.
+        if ids and ids[0] == last_token == getattr(tokenizer, "eos_token_id", None):
+            return ids[1:]
+        return ids
+
+    return _fit_user_text(tokenizer, current, target, render)
+
+
+def _fit_user_text(tokenizer, current, target, render):
     text = current["content"]
 
     def measure(candidate):
         current["content"] = candidate
-        rendered = tokenizer.apply_chat_template(
-            messages, tokenize=True, add_generation_prompt=True, **template_kwargs)
-        return len(rendered["input_ids"] if isinstance(rendered, Mapping) else rendered)
+        return render()
 
-    size = measure(text)
+    initial = measure(text)
+    size = len(initial)
     if size == target:
-        return
+        return initial
     ids = tokenizer.encode(text, add_special_tokens=False)
     # Re-render after each edit: decoding, whitespace stripping and merges at
     # template boundaries can change the number of tokens.
@@ -35,13 +67,15 @@ def fit_prompt(tokenizer, messages, target, template_kwargs):
         candidate = text if cut == len(ids) else tokenizer.decode(
             ids[:cut], clean_up_tokenization_spaces=False).rstrip("\ufffd")
         if candidate.strip():
-            remaining = target - measure(candidate)
+            rendered = measure(candidate)
+            remaining = target - len(rendered)
             if remaining == 0:
-                return
+                return rendered
             if remaining > 0:
                 for pad in (" x", " 1", "."):
-                    if measure(candidate + pad * remaining) == target:
-                        return
+                    rendered = measure(candidate + pad * remaining)
+                    if len(rendered) == target:
+                        return rendered
             cut -= max(1, -remaining)
         else:
             cut -= 1
@@ -63,10 +97,10 @@ class TokenTrace:
         self.usage = {}
 
     def observe(self, data):
-        prompt = data.get("prompt_token_ids")
-        if prompt is not None:
-            self.prompt = prompt if valid_ids(prompt) else None
+        self._observe_prompt(data.get("prompt_token_ids"))
         for choice in data.get("choices", []):
+            # vLLM puts prompt IDs on the choice for /v1/completions.
+            self._observe_prompt(choice.get("prompt_token_ids"))
             delta = choice.get("token_ids")
             if delta is not None and self.generated is not None:
                 if not valid_ids(delta) or choice.get("index", 0) != 0:
@@ -75,6 +109,13 @@ class TokenTrace:
                     self.generated.extend(delta)
         if isinstance(data.get("usage"), dict):
             self.usage = data["usage"]
+
+    def _observe_prompt(self, prompt):
+        if prompt is not None:
+            if not valid_ids(prompt) or (self.prompt is not None and prompt != self.prompt):
+                self.prompt = []
+            else:
+                self.prompt = prompt
 
     def check(self, target, output_len, previous):
         prompt_count = self.usage.get("prompt_tokens")

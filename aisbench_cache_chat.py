@@ -1,11 +1,12 @@
 """AISBench chat adapter that keeps per-request usage in the performance details."""
 import asyncio
 from contextvars import ContextVar
+from urllib.parse import urljoin
 
 from ais_bench.benchmark.models import VLLMCustomAPIChat
 from transformers import AutoTokenizer
 
-from strict_tokens import TokenTrace, fit_prompt, prompt_target
+from strict_tokens import TokenTrace, fit_prompt, fit_token_suffix, prompt_target
 
 
 # MultiTurnGenInferencer runs all turns of one conversation in one async task.
@@ -29,6 +30,8 @@ class CacheUsageChat(VLLMCustomAPIChat):
 class StrictTokenChat(CacheUsageChat):
     """Fit live conversations and compare server IDs, isolated per AISBench task."""
 
+    replay_ids = False
+
     def __init__(self, *, strict_lengths, **kwargs):
         super().__init__(**kwargs)
         self.first, self.followup = strict_lengths
@@ -39,18 +42,34 @@ class StrictTokenChat(CacheUsageChat):
         # MMEngine's dict subclasses expose arbitrary attributes, which makes
         # Transformers mistake a single chat for a batch of conversations.
         messages = [dict(message) for message in body["messages"]]
-        output.input = body["messages"] = messages
+        previous_ids = None
         if output.turn_id:
             # The native inferencer replays the dataset's original questions.
             # Keep the adjusted questions sent on the wire and append its new reply/question.
-            uid, turn, previous_messages, _ = _history.get()
+            uid, turn, previous_messages, previous_ids = _history.get()
             if uid != output.uuid or turn + 1 != output.turn_id:
                 raise RuntimeError("Strict token check lost the preceding conversation turn")
-            messages[:-2] = previous_messages
+            if not self.replay_ids:
+                messages[:-2] = previous_messages
+        body["return_token_ids"] = True
+        if self.replay_ids:
+            template_kwargs = body.pop("chat_template_kwargs", {})
+            if previous_ids is None:
+                ids = await asyncio.to_thread(fit_prompt, self.tokenizer, messages, self.first, template_kwargs)
+            else:
+                if not previous_ids:
+                    raise RuntimeError("上一轮未返回有效 token IDs，不能继续原始 ID 回填")
+                suffix = await asyncio.to_thread(fit_token_suffix, self.tokenizer, messages[-1],
+                                                 self.followup, template_kwargs, previous_ids[-1])
+                ids = previous_ids + suffix
+            del body["messages"]
+            output.input = body["prompt"] = ids
+            body["add_special_tokens"] = False
+            return body
+        output.input = body["messages"] = messages
         target = prompt_target(output.turn_id, self.first, self.followup, max_out_len)
         await asyncio.to_thread(fit_prompt, self.tokenizer, messages, target,
                                 body.get("chat_template_kwargs", {}))
-        body["return_token_ids"] = True
         return body
 
     async def _parse_usage(self, json_content, output):
@@ -65,7 +84,36 @@ class StrictTokenChat(CacheUsageChat):
         finally:
             del output.token_trace
         target = prompt_target(output.turn_id, self.first, self.followup, max_out_len)
-        output.extra_perf_data["strict_tokens"] = trace.check(target, max_out_len, previous)
+        check = trace.check(target, max_out_len, previous)
+        output.extra_perf_data["strict_tokens"] = check
+        if self.replay_ids:
+            if trace.prompt != output.input:
+                check["errors"].append("server prompt_token_ids differ from the submitted prompt IDs")
+            if check["errors"] or not output.success:
+                output.success = False
+                output.error_info = (f"Token ID replay failed at turn {output.turn_id + 1}: "
+                                     f"{check['errors']} {output.error_info}. "
+                                     "Check /v1/completions and return_token_ids.")
+                return result
+            if previous is not None:
+                # Strict replay requires the same completion length on every turn.
+                check["previous_prompt_tokens"] = len(previous) - max_out_len
         history_ids = trace.prompt + trace.generated if trace.prompt and trace.generated else []
-        _history.set((output.uuid, output.turn_id, output.input, history_ids))
+        _history.set((output.uuid, output.turn_id, None if self.replay_ids else output.input, history_ids))
         return result
+
+
+class TokenIDChat(StrictTokenChat):
+    """Use AISBench's chat scheduler with vLLM's integer-prompt completions API."""
+
+    replay_ids = True
+
+    def _get_url(self):
+        return urljoin(self.base_url, "v1/completions")
+
+    async def parse_stream_response(self, data, output):
+        for choice in data.get("choices", []):
+            output.content += choice.get("text") or ""
+        await self._parse_usage(data, output)
+
+    parse_text_response = parse_stream_response

@@ -32,7 +32,7 @@ def parse_arguments(argv=None):
     parser.add_argument("--test_type", type=str, default="stream", help="text or stream")
     parser.add_argument("--dataset", type=str, default="none", help="dataset path")
     parser.add_argument("--repeat", type=int, default=1, help="number of test repeat times")
-    parser.add_argument("--enable_think", action='store_true', default=False, help="enable thinking for ds v3.1")
+    parser.add_argument("--enable_think", action='store_true', help="enable thinking in the chat template (default: off)")
     parser.add_argument("--test_accuracy", action='store_true', default=False, help="test accuracy")
     parser.add_argument("--npu_num", type=int, default=1, help="npu numbers")
     parser.add_argument("--dataset_type", choices=("normal", "prefix_cache", "multiturn", "multi_turn"),
@@ -41,6 +41,8 @@ def parse_arguments(argv=None):
     parser.add_argument("--turn_input_len", type=int, help="new user tokens after turn 1 (default: input_len)")
     parser.add_argument("--strict_token_length", action="store_true",
                         help="fit full chat prompts and verify server usage and token-ID history (every mode)")
+    parser.add_argument("--history_mode", choices=("text", "token_ids"), default="text",
+                        help="replay chat text or exact server token IDs (token_ids implies strict every mode)")
     parser.add_argument("--infer_mode", choices=("every", "every_with_gt", "last"),
                         help="multiturn history mode (default: every)")
     parser.add_argument("--prefix_num", type=int, default=1, help="prefix numbers")
@@ -63,6 +65,10 @@ def parse_arguments(argv=None):
                         help="generate a reversed-order dataset copy (block = prefix_num)")
     args = parser.parse_args(argv)
     args.multiturn = args.dataset_type in ("multiturn", "multi_turn") or args.turns is not None
+    if args.history_mode == "token_ids":
+        if not args.multiturn or args.infer_mode not in (None, "every"):
+            parser.error("--history_mode token_ids 仅支持多轮 every 测试")
+        args.strict_token_length = True
     if args.prefix_metrics is None:
         args.prefix_metrics = args.multiturn or (args.dataset_type == "prefix_cache" and args.prefix_test)
     if not args.multiturn:
@@ -259,9 +265,8 @@ def run_multiturn_phase(args, root, dataset, stats, repeat_rate, warmup=False):
     warmup_concurrency = args.prefix_num if args.dp == 1 else args.dp
     concurrency = warmup_concurrency if warmup else args.concurrency
     rate = 0 if warmup else args.request_rate
-    generation = dict(temperature=0, ignore_eos=True)
-    if args.enable_think:
-        generation["chat_template_kwargs"] = dict(enable_thinking=True)
+    generation = dict(temperature=0, ignore_eos=True,
+                      chat_template_kwargs=dict(enable_thinking=args.enable_think))
     model = dict(attr="service", abbr=f"vllm-multiturn-{args.test_type}", path=MODEL_PATH,
                  model=MODEL_NAME, api_key=API_KEY, host_ip=HOST_IP, host_port=int(HOST_PORT),
                  url=URL, stream=args.test_type == "stream", request_rate=rate, retry=2,
@@ -269,12 +274,18 @@ def run_multiturn_phase(args, root, dataset, stats, repeat_rate, warmup=False):
                  generation_kwargs=generation)
     collect_usage = args.prefix_metrics and not warmup
     strict = args.strict_token_length and not warmup
+    history_mode = "text" if warmup else args.history_mode
+    stats = dict(stats, history_mode=history_mode)
+    if history_mode == "token_ids":
+        logging.info("原始 ID 回填使用 /v1/completions，请确保服务及代理支持整数 prompt 和 return_token_ids")
+        model["abbr"] = f"vllm-multiturn-ids-{args.test_type}"
     if strict:
         model["strict_lengths"] = [args.input_len, args.turn_input_len]
         # A retry could mix partial streaming IDs from two independent generations.
         model["retry"] = 1
         logging.info("严格校验每轮完整输入、输出和历史 token IDs，服务及代理需支持 return_token_ids")
-    multiturn.write_configs(root, dataset, stats["infer_mode"], model, collect_usage=collect_usage)
+    multiturn.write_configs(root, dataset, stats["infer_mode"], model,
+                            collect_usage=collect_usage, history_mode=history_mode)
     command = ["ais_bench", "--config-dir", str(root), "--models", "mt_chat", "--datasets",
                "mt_dialogues", "--mode", "perf", "--summarizer", DEFAULT_PERFORMANCE_TEST,
                "--work-dir", OUTPUT_DIR, "--debug", "--num-warmups", "0"]
@@ -351,8 +362,8 @@ def modify_aisbench_api(concurrency, output_len, request_rate_param=None):
             generation_kwargs = "temperature=0.6,\n\t\t\ttop_p = 0.95"
         else:
             generation_kwargs = "temperature=0,\n\t\t\tignore_eos=True"
-        if enable_think:
-            generation_kwargs = generation_kwargs + ",\n\t\t\tchat_template_kwargs={\"enable_thinking\": True}"
+        generation_kwargs += f",\n\t\t\tchat_template_kwargs=dict(enable_thinking={enable_think})"
+        tt = tt.replace("thinking_for_replace", str(enable_think))
         tt = re.sub("generation_kwargs_for_replace", generation_kwargs.expandtabs(4), tt)
         print(tt, end='')
         file_temp.write(tt)

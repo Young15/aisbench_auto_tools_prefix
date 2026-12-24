@@ -201,6 +201,23 @@ class CacheSnapshotTests(unittest.TestCase):
 
 
 class TurnCacheTests(unittest.TestCase):
+    def test_decode_coverage_clips_hits_to_previous_generated_interval(self):
+        rows = []
+        for hits in (1024, 6912, 7300, None):
+            row = self.row(1, hits, 11264)
+            row["extra_perf_data"]["strict_tokens"] = dict(
+                errors=[], matched_tokens=7168, history_tokens=7168, previous_prompt_tokens=4096)
+            rows.append(row)
+        folder = self.details("ids", rows)
+        report = metrics.turn_cache_summary([folder], "chat", "every")
+        self.assertIn("Decode KV prefix coverage", report)
+        self.assertIn("5888/9216", report)
+        self.assertIn("63.89%", report)
+        missing = self.details("missing", [rows[-1]])
+        report = metrics.turn_cache_summary([missing], "chat", "every")
+        self.assertEqual(report.split("Decode KV prefix coverage")[1].splitlines()[2].split(),
+                         ["2", "N/A", "N/A"])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

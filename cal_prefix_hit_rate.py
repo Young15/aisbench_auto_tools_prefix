@@ -135,18 +135,32 @@ class _TurnUsage:
     valid: int = 0
     hits: int = 0
     prompts: int = 0
+    replay: bool = False
+    decode_hits: int = 0
+    decode_tokens: int = 0
 
     def add(self, row):
         self.requests += 1
         usage = row.get("extra_perf_data")
         if row.get("success") is not True or not isinstance(usage, dict):
             return
+        check = usage.get("strict_tokens")
+        if not isinstance(check, dict):
+            check = {}
+        self.replay |= "previous_prompt_tokens" in check
         hits = usage.get("cached_tokens")
         prompts = usage.get("usage_prompt_tokens")
         if type(hits) is int and type(prompts) is int and prompts > 0 and 0 <= hits <= prompts:
             self.valid += 1
             self.hits += hits
             self.prompts += prompts
+            start = check.get("previous_prompt_tokens")
+            end = check.get("history_tokens")
+            if (type(start) is int and type(end) is int and 0 < start < end <= prompts
+                    and check.get("errors") == [] and check.get("matched_tokens") == end):
+                # Only credit the cached prefix's overlap with the preceding answer.
+                self.decode_hits += max(0, min(hits, end) - start)
+                self.decode_tokens += end - start
 
 
 def _turn_number(row, mode):
@@ -198,6 +212,17 @@ def turn_cache_summary(folders, model_abbr, mode):
         lines.append(f"{number:<10}{coverage:<20}{rate:<16}{tokens}")
     if not turns:
         lines.append("N/A (no turn details)")
+    if any(usage.replay for usage in turns.values()):
+        lines.extend(["Decode KV prefix coverage (API usage)",
+                      f"{'turn':<10}{'coverage':<16}cached/previous output tokens"])
+        for number, usage in sorted(turns.items()):
+            if number == 1:
+                continue
+            if usage.decode_tokens:
+                rate = format(usage.decode_hits / usage.decode_tokens, ".2%")
+                lines.append(f"{number:<10}{rate:<16}{usage.decode_hits}/{usage.decode_tokens}")
+            else:
+                lines.append(f"{number:<10}{'N/A':<16}N/A")
     if skipped:
         lines.append(f"Skipped invalid or unassigned records: {skipped}")
     if any(t.valid < t.requests for t in turns.values()):

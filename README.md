@@ -80,13 +80,14 @@ POD_INFO = []
 | --test_type | str |text or stream，测试流式or非流式，默认流式即stream |
 | --dataset | str | 单轮使用 GSM8K。多轮支持 MTBench、ShareGPT 和纯文本 messages |
 | --repeat | int | 单条命令的测试次数，默认值1，注：数据采集功能只能采集最后一次测试数据 |
-| --enable_think | bool | DeepSeek V3.1模型开启think功能，默认值false |
+| --enable_think | bool | 默认显式设置 `enable_thinking=False`。添加该参数后传入 True，需模型模板支持 |
 | --test_accuracy | bool | 测试精度，仅支持gsm8k数据集，默认值false |
 | --npu_num | int | npu卡数，用于计算单卡吞吐，默认值1 |
 | --dataset_type| str | normal、prefix_cache 或 multiturn，默认 normal |
 | --turns | int | 生成的每个会话轮数，至少 2。指定后开启多轮，multiturn 默认 3 轮 |
 | --turn_input_len | int | 多轮中第二轮起每轮新增用户正文的目标 token 数，默认等于 input_len |
 | --strict_token_length | bool | 多轮 every 模式按完整 prompt 控制长度，并核验服务端 token 数和逐轮历史 ID。默认关闭 |
+| --history_mode | str | `text`（默认）回填回答文本，`token_ids` 回填原始 ID 并自动启用严格校验 |
 | --infer_mode | str | 多轮推理模式，支持 every（默认）、every_with_gt 和 last |
 | --prefix_num | int | 前缀个数，默认值1 |
 | --repeat_rate| str | 数据集前缀重复率，默认值0.5，支持格式：百分比如 "50%" 或小数如 "0.5" |
@@ -105,7 +106,7 @@ POD_INFO = []
 ### 多轮对话性能测试
 
 按上文配置 `config.py`。多轮路径使用 AISBench 的 `--config-dir` 和内置 `mtbench_gen`，无需改动 AISBench 安装目录。
-已用 `ais-bench-benchmark==3.1.20260630` 验证。服务需支持 `/v1/chat/completions`。支持 `--test_type stream` 和 `text`，不支持 `--test_accuracy`。
+已用 `ais-bench-benchmark==3.1.20260630` 验证。文本回填使用 `/v1/chat/completions`，原始 ID 回填使用 `/v1/completions`。支持 `--test_type stream` 和 `text`，不支持 `--test_accuracy`。
 参见 [AISBench 多轮测评指南](https://ais-bench-benchmark.readthedocs.io/en/latest/advanced_tutorials/multiturn_benchmark.html)。
 
 **生成 2 个会话，每个 3 轮。** 首问 2048 token，后续每轮新增 128 token，每轮最多生成 64 token。
@@ -174,6 +175,37 @@ python3 aisbench_test.py --dataset_type multiturn --data_num 1 --turns 3 \
 严格模式支持 stream 和 text，仅用于固定长度的 `every` 正式测试，不校验预热。禁止与 `--length_*` 混用。
 回放 `--dataset` 时也会调整当前问题，可显式指定两种输入长度，源文件保持不变。
 严格模式每个请求只尝试一次，避免混合重试前后的流式 ID。逐轮分词与额外的 ID 传输会增加开销，比较性能时请保持此开关一致。
+
+#### 原始 Token ID 回填与 Decode KV 复用测试
+
+每轮新增 4096 个输入 token（含模板），回答 3072 个 token，单会话 3 轮。
+
+```bash
+python3 aisbench_test.py --dataset_type multiturn --data_num 1 --turns 3 \
+    --input_len 4096 --turn_input_len 4096 --output_len 3072 \
+    --concurrency 1 --request_rate 0 --test_type stream --infer_mode every \
+    --history_mode token_ids
+```
+
+服务和 PD Proxy 必须支持 [vLLM Completions](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/openai/completion/protocol.py) 的整数数组 `prompt`、`return_token_ids=true` 和 `add_special_tokens=false`。
+请透传 `usage`、`choices[0].prompt_token_ids`（流式首包）和各包的 `choices[0].token_ids`。缓存统计需额外透传 `usage.prompt_tokens_details.cached_tokens`。
+
+首轮在本地按模型聊天模板分词。后续请求依次拼接上一轮服务端输入 ID、完整生成 ID 和新一轮的分隔符、问题及生成提示 ID。历史回答不经过文本解码再分词。
+思考开关作用于本地模板。请确保 `MODEL_PATH` 与服务使用同一分词器和聊天模板。每次请求都逐项校验服务端回传的完整输入 ID。缺失或不一致时停止该会话，测试失败，不回退到文本模式。
+
+| 轮次 | 完整输入 | 需逐项匹配的历史 | 仅复用完整历史时的理论命中率 |
+| --- | ---: | ---: | ---: |
+| 1 | 4096 | 0 | 0% |
+| 2 | 11264 | 7168 | 63.64% |
+| 3 | 18432 | 14336 | 77.78% |
+
+逐轮命中表下的 `Decode KV prefix coverage` 估算缓存前缀覆盖上一轮生成区间的比例。对有效请求，命中部分为
+`max(0, min(cached_tokens, 历史长度) - 上轮输入长度)`，按总命中量除以上轮总输出量汇总。只统计通过严格校验且有有效缓存计数的请求。
+该数值无法区分 KV 来源，也不能单独证明 D 写回的 KV 由 P 读取。实际命中受末 token 是否计算、chunk 对齐和缓存驱逐影响。
+例如上轮 3072 个生成 token 中只有 3071 个已有 KV，且仅存储完整 256-token chunk，若输入已对齐，最多覆盖 2816 个（91.67%）。
+
+该模式仅支持定长 `every`，默认不预热。`--prefix_test` 仍通过聊天接口单独预热。与文本模式对比时，改用 `--history_mode text --strict_token_length`，并隔离两次测试的缓存，避免相同请求预热后干扰结果。
+CSV 的 `history_mode` 区分两种回填方式。保留原始生成 ID 可能保留普通聊天模板会移除的内容，适合测试前缀复用上限。
 
 **回放已有会话。** 将下例保存为 `dialogues.jsonl`，每行一个会话。各会话轮数可以不同。
 

@@ -18,6 +18,7 @@ models = [
         generation_kwargs=dict(
             temperature=0,
             ignore_eos=True,
+            chat_template_kwargs=dict(enable_thinking=thinking_for_replace),
         )
     )
 ]
