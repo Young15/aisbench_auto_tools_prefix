@@ -129,6 +129,11 @@ def get_prefix_hits_total(ip_address, port, model_name=None):
     return _get_prefix_cache_metrics(ip_address, port, 'hits', model_name)
 
 
+def valid_cache_counts(hits, prompts):
+    """Only use cache hits paired with a positive service-reported prompt length."""
+    return type(hits) is int and type(prompts) is int and prompts > 0 and 0 <= hits <= prompts
+
+
 @dataclass
 class _TurnUsage:
     requests: int = 0
@@ -150,7 +155,7 @@ class _TurnUsage:
         self.replay |= "previous_prompt_tokens" in check
         hits = usage.get("cached_tokens")
         prompts = usage.get("usage_prompt_tokens")
-        if type(hits) is int and type(prompts) is int and prompts > 0 and 0 <= hits <= prompts:
+        if valid_cache_counts(hits, prompts):
             self.valid += 1
             self.hits += hits
             self.prompts += prompts
@@ -163,7 +168,8 @@ class _TurnUsage:
                 self.decode_tokens += end - start
 
 
-def _turn_number(row, mode):
+def turn_number(row, mode):
+    """Return the displayed conversation turn, including last-only inference."""
     # GenInferencer reports turn_id=0 in last mode, even for a long history.
     turn = row.get("turn_id")
     if mode != "last" and type(turn) is int and turn >= 0:
@@ -195,7 +201,7 @@ def turn_cache_summary(folders, model_abbr, mode):
                     except json.JSONDecodeError:
                         skipped += 1
                         continue
-                    number = _turn_number(row, mode) if isinstance(row, dict) else None
+                    number = turn_number(row, mode) if isinstance(row, dict) else None
                     if not number:
                         skipped += 1
                         continue

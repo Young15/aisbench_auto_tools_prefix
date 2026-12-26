@@ -247,6 +247,39 @@ python3 aisbench_test.py --dataset_type prefix_cache --turns 3 --data_num 8 \
 `aisbench_result.csv` 增加 `infer_mode`、`sessions`（会话数）、`turns`（所有会话总轮数）、`expected_requests`（整批预期请求数）和 `failed_req`（失败请求数）。
 `total_req` 为 AISBench 实际统计的请求数，稳态模式只统计稳态阶段。`input_len` 是含历史的平均输入长度。可在输出目录的 `*_details.jsonl` 中检查实际请求内容。
 
+### 多轮 TTFT 离线统计
+
+已有实验无需重跑。使用安装了 NumPy 和 requests 的 Python 环境，指定包含 `performances/` 的正式实验目录。一次 `--experiment` 对应一个 repeat，按参数顺序编号。报告目录使用独立路径，同名 CSV 会被覆盖。
+
+```bash
+python3 ttft_analysis.py --run-id chat-01 \
+    --experiment outputs/default/20261224_202940 \
+    --experiment outputs/default/20261224_202955 \
+    --out reports/chat-01
+```
+
+工具只读加载 `performances/<model_abbr>/mtbench_details.jsonl` 及 `db_data/*.db`，也接受直接存储的时间数组。自动识别唯一的多轮明细和本项目生成的 `configs/*.py` 字面量，不执行配置。多个模型时传 `--model-abbr`。没有快照时，传 `--infer-mode every`、`every_with_gt` 或 `last`，并确认传入的都是正式流式目录。识别到 `warmup.jsonl`、非流式或重复目录会跳过。
+
+可补充 `--history-mode token_ids`、`--turn-interval 1`、`--concurrency 4`、`--turns 3`、`--topology serial`、`--cache-config skip_l1` 等实验条件。参数作用于本次所有目录，与快照冲突时会报错。未记录的信息留空。不同的缓存策略、预热条件或数据集如无法从快照区分，请分开运行。变长会话不要指定固定轮数。
+
+新压测可在原命令追加 `--ttft_out`。仅在多轮流式正式测试结束后分析，默认关闭。预热目录不会传给统计脚本。
+
+```bash
+python3 aisbench_test.py --turns 3 --data_num 2 --input_len 2048 \
+    --turn_input_len 128 --output_len 64 --concurrency 2 --repeat 2 \
+    --test_type stream --infer_mode every --ttft_out reports/chat-02
+```
+
+| 文件 | 阅读方式 |
+|---|---|
+| `ttft_requests.csv` | 每条请求按 repeat、uuid 和原始 turn_id 关联。turn 展示从 1 开始的实际轮次。delta_ttft_ms 只比较同一会话连续有效的两轮。失败、时间损坏、重复冲突保留状态，耗时留空。 |
+| `ttft_by_turn.csv` | 同配置、同轮次分别按 repeat 及 ALL 汇总。ALL 从原始请求重算均值、P90、P99。固定轮数时 missing_turn_n 统计已观察会话中未发出的轮次。 |
+| `ttft_slow_requests.csv` | 取同配置、同轮次 ALL 中 TTFT 不低于 P90 的请求，保留并列，ge_p99 标记尾部。单样本也会入选，不能据此判断性能异常。 |
+
+TTFT 从 POST 前计至第一条有效 SSE，可能是空内容的 role 消息。TPOT 按 AISBench 的末事件到首事件间隔除以输出 Token 数减一，输出不超过一个 Token 时记 0，`has_decode` 标记是否有效。终端输出每次实验跨轮的官方舍入口径，CSV 保留毫秒原始精度。仅与 `default_perf` 全量流式结果对账。
+
+`api_hit_rate` 使用有效服务端命中量之和除以对应输入量之和。`prev_answer_coverage` 只统计严格校验通过的连续原始 ID 回填。旧明细缺少上一轮输入长度时，核对历史长度后推导并标记 `derived`。两项均为 0 到 1 的比率。严格校验失败的成功请求保留耗时，排除缓存对照。未采集的值留空，`stage_status=client_only` 表示没有关联服务端，不能从 API 命中量推断 Yuanrong 实际读取量。
+
 ### ※ 数据集生成逻辑
 
 前缀：随机挑选一条未使用的GSM8K数据，重复/截取到输入长度input_len

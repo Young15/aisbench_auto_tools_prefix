@@ -37,6 +37,7 @@ def parse_arguments(argv=None):
     parser.add_argument("--npu_num", type=int, default=1, help="npu numbers")
     parser.add_argument("--dataset_type", choices=("normal", "prefix_cache", "multiturn", "multi_turn"),
                         default="normal", help="normal, prefix_cache or multiturn")
+    parser.add_argument("--ttft_out", type=Path, help="多轮流式正式测试结束后，输出逐轮 TTFT 报告到此目录")
     parser.add_argument("--turns", type=int, help="turns per generated session (multiturn default: 3)")
     parser.add_argument("--turn_input_len", type=int, help="new user tokens after turn 1 (default: input_len)")
     parser.add_argument("--turn_interval", type=float, default=0.0,
@@ -67,6 +68,8 @@ def parse_arguments(argv=None):
                         help="generate a reversed-order dataset copy (block = prefix_num)")
     args = parser.parse_args(argv)
     args.multiturn = args.dataset_type in ("multiturn", "multi_turn") or args.turns is not None
+    if args.ttft_out and (not args.multiturn or args.test_type != "stream"):
+        parser.error("--ttft_out 仅支持多轮 --test_type stream")
     if not math.isfinite(args.turn_interval) or args.turn_interval < 0:
         parser.error("--turn_interval 必须是非负有限秒数")
     if args.turn_interval and not args.multiturn:
@@ -310,6 +313,15 @@ def run_multiturn_phase(args, root, dataset, stats, repeat_rate, warmup=False):
         summary = turn_cache_summary(folders, model["abbr"], stats["infer_mode"])
         print(summary)
         append_cache_log(summary)
+    if args.ttft_out and not warmup:
+        from ttft_analysis import analyze
+
+        analyze(folders, args.ttft_out, run_id=Path(folders[0]).name if folders[0] else args.ttft_out.name,
+                model_abbr=model["abbr"], infer_mode=stats["infer_mode"], history_mode=history_mode,
+                turn_interval=interval, concurrency=concurrency, strict=strict, model=MODEL_NAME,
+                input_len=args.input_len if args.dataset == "none" or strict else None,
+                turn_input_len=args.turn_input_len, output_len=args.output_len, request_rate=rate,
+                warmup_enabled=args.prefix_test, turns=args.turns)
     if strict:
         for repeat, folder in enumerate(folders, 1):
             if not folder or folder in folders[:repeat - 1]:
