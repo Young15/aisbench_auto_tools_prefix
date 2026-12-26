@@ -106,7 +106,7 @@ def write_dialogues(path, dialogues, mode):
                 expected_requests=sessions if mode == "last" else turns)
 
 
-def write_configs(root, dataset, mode, model, *, collect_usage=False, history_mode="text"):
+def write_configs(root, dataset, mode, model, *, collect_usage=False, history_mode="text", capture_id=False):
     """Use private task configs without replacing AISBench's built-in files."""
     (root / "models").mkdir(exist_ok=True)
     (root / "datasets").mkdir(exist_ok=True)
@@ -116,7 +116,7 @@ def write_configs(root, dataset, mode, model, *, collect_usage=False, history_mo
         module, chat = "aisbench_cache_chat", "StrictTokenChat"
     elif collect_usage:
         module, chat = "aisbench_cache_chat", "CacheUsageChat"
-    elif model.get("turn_interval"):
+    elif model.get("turn_interval") or capture_id:
         module, chat = "aisbench_cache_chat", "TurnIntervalChat"
     else:
         module, chat = "ais_bench.benchmark.models", "VLLMCustomAPIChat"

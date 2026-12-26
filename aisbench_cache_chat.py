@@ -20,6 +20,24 @@ class TurnIntervalChat(VLLMCustomAPIChat):
         super().__init__(**kwargs)
         self.turn_interval = turn_interval
 
+    async def stream_infer(self, request_body, output):
+        """Scope response metadata to the same HTTP attempt as time_points."""
+        extra = output.extra_perf_data
+        extra["attempt"] = extra.get("attempt", 0) + 1
+        for field in ("server_request_id", "id_status", "cached_tokens", "usage_prompt_tokens"):
+            extra.pop(field, None)
+        return await super().stream_infer(request_body, output)
+
+    async def _parse_usage(self, json_content, output):
+        # Chat and raw-ID completions both visit this hook on every SSE,
+        # including the role-only event and the final usage event.
+        extra = output.extra_perf_data
+        rid = json_content.get("id")
+        if isinstance(rid, str) and rid and extra.get("id_status") != "id_conflict":
+            if extra.setdefault("server_request_id", rid) != rid:
+                extra.update(server_request_id=None, id_status="id_conflict")
+        await super()._parse_usage(json_content, output)
+
     async def generate(self, input_data, max_out_len, output, **kwargs):
         if self.turn_interval > 0 and output.turn_id > 0:
             await asyncio.sleep(self.turn_interval)

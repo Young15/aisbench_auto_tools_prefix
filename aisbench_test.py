@@ -297,7 +297,8 @@ def run_multiturn_phase(args, root, dataset, stats, repeat_rate, warmup=False):
         model["retry"] = 1
         logging.info("严格校验每轮完整输入、输出和历史 token IDs，服务及代理需支持 return_token_ids")
     multiturn.write_configs(root, dataset, stats["infer_mode"], model,
-                            collect_usage=collect_usage, history_mode=history_mode)
+                            collect_usage=collect_usage, history_mode=history_mode,
+                            capture_id=bool(args.ttft_out and not warmup))
     command = ["ais_bench", "--config-dir", str(root), "--models", "mt_chat", "--datasets",
                "mt_dialogues", "--mode", "perf", "--summarizer", DEFAULT_PERFORMANCE_TEST,
                "--work-dir", OUTPUT_DIR, "--debug", "--num-warmups", "0"]

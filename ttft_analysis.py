@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reconstruct client-side TTFT from completed AISBench multi-turn experiments."""
+"""Reconstruct multi-turn TTFT and optionally join single-host 1P1D server traces."""
 
 import argparse
 import ast
@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from cal_prefix_hit_rate import turn_number, valid_cache_counts
+from ttft_trace import SERVER_COLUMNS, attach_traces
 
 logger = logging.getLogger(__name__)
 MODES = ("every", "every_with_gt", "last")
@@ -36,20 +37,6 @@ GROUP = (
     "warmup_enabled",
     "topology",
     "cache_config",
-)
-SERVER_COLUMNS = (
-    "edge_ms",
-    "proxy_self_ms",
-    "p_ms",
-    "d_first_ms",
-    "p_lookup_wait_ms",
-    "p_lookup_activity_ms",
-    "yr_get_work_ms",
-    "host_copy_work_ms",
-    "p_remote_wait_ms",
-    "p_run_to_output_ms",
-    "h2d_ms",
-    "yr_loaded_bytes",
 )
 
 
@@ -233,6 +220,8 @@ def _read_rows(path, config):
                 "cached_tokens": extra.get("cached_tokens"),
                 "usage_prompt_tokens": extra.get("usage_prompt_tokens"),
                 "server_request_id": extra.get("server_request_id"),
+                "id_status": extra.get("id_status"),
+                "attempt": extra.get("attempt"),
                 "check": check,
             }
             rows[key] = result
@@ -280,7 +269,7 @@ def _history(row, prev, config):
         strict_status=status,
         history_tokens=end,
         matched_tokens=matched,
-        id_status="present" if row.get("server_request_id") else "missing",
+        id_status=row.get("id_status") or ("present" if row.get("server_request_id") else "missing"),
         stage_status="client_only",
     )
     if followup:
@@ -402,17 +391,47 @@ def _aggregate(rows):
         for key in ("prompt_tokens", "output_tokens", "history_match", "delta_ttft_ms"):
             values = [r[key] for r in items if r["success"] and r.get(key) is not None]
             metrics[key + "_avg"] = float(np.mean(values)) if values else None
-        metrics["stage_status"] = "client_only"
-        metrics.update(
-            p_avg_ms=None, d_first_avg_ms=None, p_lookup_wait_avg_ms=None, yr_get_work_avg_ms=None, yr_get_n=0
+        metrics["stage_status"] = (
+            "client_only" if all(r["stage_status"] == "client_only" for r in items) else "traced"
         )
+        metrics["pd_matched_n"] = sum(r["stage_status"] == "ok" for r in items)
+        metrics["proxy_n"] = sum(r.get("proxy_ms") is not None for r in items)
+        metrics["partial_n"] = sum(r["stage_status"] == "partial" for r in items)
+        for key in (
+            "p",
+            "d_first",
+            "p_lookup_wait",
+            "yr_get_work",
+            "p_forward_device_max",
+            "pd_read_union",
+            "d_first_forward_device_max",
+            "p_unobserved",
+            "d_unobserved",
+            "p_forward_host",
+            "d_first_forward_host",
+            "pd_ready",
+            "pd_to_forward_gap",
+            "p_store_submit",
+            "d_store_submit",
+            "p_remote_wait",
+            "d_lookup_activity",
+        ):
+            samples = [r[key + "_ms"] for r in items if r.get(key + "_ms") is not None]
+            metrics[key + "_avg_ms"] = float(np.mean(samples)) if samples else None
+            metrics[key + "_n" if key != "yr_get_work" else "yr_get_n"] = len(samples)
         summary.append(metrics)
         if repeat == "ALL" and metrics["ttft_n"]:
             for row in items:
                 if row.get("ttft_ms", -1) >= metrics["ttft_p90_ms"]:
+                    deltas = {
+                        name + "_delta_ms": row[name + "_ms"] - metrics[name + "_avg_ms"]
+                        for name in ("p", "d_first", "p_lookup_wait", "yr_get_work")
+                        if row.get(name + "_ms") is not None
+                    }
                     slow.append(
                         dict(
                             row,
+                            **deltas,
                             turn_p90_ms=metrics["ttft_p90_ms"],
                             turn_p99_ms=metrics["ttft_p99_ms"],
                             ge_p99=int(row["ttft_ms"] >= metrics["ttft_p99_ms"]),
@@ -429,8 +448,8 @@ def _write(path, records, columns):
         writer.writerows(records)
 
 
-def analyze(folders, out, *, run_id, model_abbr=None, **options):
-    """Write three client-only reports for the formal experiment directories in order."""
+def analyze(folders, out, *, run_id, model_abbr=None, logs=None, tp_size=4, **options):
+    """Report formal experiments and optionally join same-host serial PD traces."""
     for key in ("concurrency", "turns", "input_len", "turn_input_len", "output_len"):
         if options.get(key) is not None and options[key] < 1:
             raise ValueError(f"{key} 必须为正整数")
@@ -469,9 +488,13 @@ def analyze(folders, out, *, run_id, model_abbr=None, **options):
             )
     if not requests:
         raise ValueError("没有可分析的正式流式多轮明细")
-    summary, slow = _aggregate(requests)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
+    if logs:
+        if options.get("topology") != "serial" or tp_size < 1:
+            raise ValueError("--logs 需要 --topology serial 且 --tp-size 为正整数")
+        attach_traces(requests, logs, tp_size, out / "ttft_timeline.html")
+    summary, slow = _aggregate(requests)
     columns = [
         "run_id",
         "repeat_id",
@@ -504,6 +527,7 @@ def analyze(folders, out, *, run_id, model_abbr=None, **options):
         "prev_answer_coverage",
         "server_request_id",
         "id_status",
+        "attempt",
         "stage_status",
         *SERVER_COLUMNS,
     ]
@@ -546,6 +570,8 @@ def main():
     parser.add_argument("--infer-mode", choices=MODES)
     parser.add_argument("--history-mode", choices=("text", "token_ids"))
     parser.add_argument("--topology", choices=("serial", "layerwise", "direct"))
+    parser.add_argument("--logs", action="append", type=Path, help="本次单机串行 PD 采集日志或目录，可重复指定")
+    parser.add_argument("--tp-size", type=int, default=4, help="P、D 各自的 TP 数，默认 4")
     parser.add_argument("--model")
     parser.add_argument("--cache-config", help="同组缓存配置的标识")
     parser.add_argument("--strict", action="store_true", default=None)

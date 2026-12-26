@@ -280,6 +280,47 @@ TTFT 从 POST 前计至第一条有效 SSE，可能是空内容的 role 消息�
 
 `api_hit_rate` 使用有效服务端命中量之和除以对应输入量之和。`prev_answer_coverage` 只统计严格校验通过的连续原始 ID 回填。旧明细缺少上一轮输入长度时，核对历史长度后推导并标记 `derived`。两项均为 0 到 1 的比率。严格校验失败的成功请求保留耗时，排除缓存对照。未采集的值留空，`stage_status=client_only` 表示没有关联服务端，不能从 API 命中量推断 Yuanrong 实际读取量。
 
+### 单机 1P1D 逐请求 TTFT 时间线
+
+适用于 Qwen3-30B 的单机串行部署，P、D 各 TP4，普通 `load_balance_proxy_server_example.py`，`MultiConnector` 组合 MooncakeConnectorV1 和 LMCacheMPConnector。代理、两个引擎和两个 LMCache Server 应使用同一主机、同一单调时钟域。保持进程独立日志，不能把跨机或多次重启后的日志随意混合。以下命令使用部署指南的相对目录，按实际位置调整。
+
+1. 使用包含 TTFT 埋点的 vLLM-Ascend v0.30.0 分支和 LMCache，确认运行时加载的是这两份源码。保持原部署的模型、TP、APC 和缓存策略不变。启动**两个 LMCache Server 和两个 vLLM 实例之前**，在每个启动环境设置下列变量。INFO 日志需保留。
+2. 按原参数启动普通代理并追加 `--ttft-trace`。为本轮测试保留干净的服务日志。诊断信息含请求 ID，日志和 HTML 仅供受控环境分析。
+3. 在客户端沿用多轮命令，设置 `--test_type stream --ttft_out reports/client`。默认缓存统计、严格长度、原始 ID 回填、轮间等待适配器都会从响应中提取 ID。关闭前缀统计时也建议显式带上 `--ttft_out`。重试按成功尝试的 ID 关联。无需修改 AISBench 安装包。
+
+```bash
+export VLLM_ASCEND_TTFT_TRACE=1
+export LMCACHE_TTFT_TRACE=1
+```
+
+等所有请求完成、设备回调和日志写完后，在能读取实验目录及服务日志的环境执行：
+
+```bash
+python3 ttft_analysis.py --run-id qwen-1p1d \
+    --experiment "$EXP" --topology serial --tp-size 4 \
+    --logs proxylog/proxy_l1.log \
+    --logs vllmlog/vllm_p_store.log --logs vllmlog/vllm_d_store.log \
+    --logs lmlog/lmc_p_l1.log --logs lmlog/lmc_d_l1.log \
+    --out reports/serial
+```
+
+`EXP` 是一次正式测试的实验目录，里面有 `performances/`。多次重复可多次传入 `--experiment`。日志可以传单文件或含 .log、.out、.jsonl、.txt 的目录。除了三张 CSV，浏览器打开本地 `ttft_timeline.html` 可按请求选择时间线。省略 `--logs` 仍可复算旧数据。关闭诊断时去掉代理开关，取消上述两个环境变量并重启对应进程。
+
+**关联链。** 一轮由 run、repeat、uuid、turn_id 标识。响应顶层 id 保存到 extra_perf_data.server_request_id。以代理实际转发的 id 匹配 proxy 事件，用 P 返回的 remote_request_id 找到 P 内部 ID；D 分配接收槽时的 bind 同时持有 P、D 内部 ID。随后用两端的完整 ID 匹配 Forward、传输、Lookup、Retrieve 和 Store。Server 内部按进程实例、prefetch、adapter、op、task 连接。无需改变请求头、随机后缀或缓存 Key。Chat 和整数 prompt 均使用原始响应 id，不截后缀。
+
+| 请求字段 | 解释 |
+|---|---|
+| edge_ms、proxy_self_ms、p_ms、d_first_ms | 仅这四项相加还原 AISBench TTFT。依次是客户端及链路余量、代理自身、P 调用、D 调用到首条有效 SSE。代理重试等待可包含在 HTTP 调用内。 |
+| p_forward_host_ms、d_first_forward_host_ms | 模型调用的 Host 区间并集。P 保留多步，D 每 Rank 仅取首个实际计算批次。before_forward_ms、after_forward_ms 是该端调用两侧余量。 |
+| p_forward_device_max_ms、d_first_forward_device_max_ms | NPU Event 计时，同一 Rank 的多次调用求和后取最大值。共享 batch 的成员共享此时间。不能定位成 CPU 时间轴上的精确执行区间。 |
+| pd_read_union_ms、pd_read_work_ms、pd_read_bytes | Mooncake 同步读的 Host 区间并集、各 Rank 读调用耗时之和、成功读取字节。pd_ready_ms 为 D 授权至全部必要接收任务完成，pd_to_forward_gap_ms 为最后就绪至 D 首次调用。 |
+| p_* / d_* | 分别给出 Lookup、预取五阶段、Yuanrong SDK 与 Host Copy 累计时间、成功复制字节、是否实际选择 LMCache 恢复，以及 Worker 观察到的恢复时间。未加 P/D 前缀的 Get、Copy、H2D 和字节列沿用 P 端口径。 |
+| store_submit_ms、d2h_ms、p_d2h_pd_read_overlap_ms | 前两项带 p_ 或 d_ 前缀。分别为提交并集和设备事件最大 Rank 时间。最后一项表示 P 写回提交至回调窗口与 PD 读取的交叠上界，不能证明设备争用。后续 Decode Store 不计入首次输出。 |
+| observed_ms、unobserved_ms、overlap_ms | 各端主机活动区间并集、端内未覆盖余量、重复覆盖量。可见活动不一定阻塞首包。不要再加上设备、Adapter 子阶段或后台任务。 |
+| stage_status | ok 表示三个核心点的 Rank 覆盖齐全。partial、missing_id、missing_proxy、missing_p_id、missing_bind、ambiguous、retried、boundary_error、malformed_trace 表示缺测或不能安全归因。单项缺失留空。优先检查日志是否齐全、是否同机以及 TP 数。 |
+
+现有历史 CSV 和聚合日志无法还原缺失的单请求 ID。跨请求合批的 L2 后台写入不能仅凭时间顺序分摊给某一轮。建议按同轮 P90/P99 样本比较，开启诊断后与关闭诊断的同负载基线核对开销。
+
 ### ※ 数据集生成逻辑
 
 前缀：随机挑选一条未使用的GSM8K数据，重复/截取到输入长度input_len
